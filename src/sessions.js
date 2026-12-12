@@ -2,6 +2,7 @@
 // Finding Copilot CLI and Claude Code sessions on disk and tailing their logs.
 const fs = require('node:fs');
 const path = require('node:path');
+const { proc, looksLikeAgent } = require('./proc');
 
 const RECENT_MS = 24 * 60 * 60 * 1000;
 
@@ -16,20 +17,11 @@ function readYamlish(file) {
   return out;
 }
 
-// Clock tick (since boot) at which a process started, or null if it isn't running.
-function procStart(pid) {
-  try {
-    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-    return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]); // field 22; the name (field 2) may contain spaces
-  } catch { return null; }
-}
-
-let bootMs = null;
-function procStartMs(pid) {
-  const ticks = procStart(pid);
-  if (ticks === null) return null;
-  if (bootMs === null) bootMs = Number(/^btime (\d+)/m.exec(fs.readFileSync('/proc/stat', 'utf8'))[1]) * 1000;
-  return bootMs + ticks * 10; // Linux reports 100 ticks per second
+// A running process that looks like Copilot or Claude Code: { startMs, ticks, cmd }, or null.
+function agentProcess(pid) {
+  const info = proc.info(pid);
+  if (!info || (info.cmd && !looksLikeAgent(info.cmd))) return null;
+  return info;
 }
 
 // Copilot keeps inuse.<pid>.lock in a session's folder while it is open. Crashes leave it behind,
@@ -40,9 +32,9 @@ function copilotOpen(dir) {
   try { names = fs.readdirSync(dir); } catch { return false; }
   return names.some((n) => {
     const m = /^inuse\.(\d+)\.lock$/.exec(n);
-    const started = m && procStartMs(m[1]);
-    if (!started) return false;
-    try { return fs.statSync(path.join(dir, n)).mtimeMs >= started - 2000; } catch { return false; }
+    const p = m && agentProcess(m[1]);
+    if (!p) return false;
+    try { return fs.statSync(path.join(dir, n)).mtimeMs >= p.startMs - 2000; } catch { return false; }
   });
 }
 
@@ -112,9 +104,12 @@ function listClaude(claudeHome, now = Date.now(), all = false) {
   for (const f of regFiles) {
     try {
       const r = JSON.parse(fs.readFileSync(path.join(claudeHome, 'sessions', f), 'utf8'));
-      const started = r && r.sessionId && r.pid ? procStart(r.pid) : null;
-      if (started === null) continue;
-      if (r.procStart && Number(r.procStart) !== started) continue; // pid reused by another program
+      const p = r && r.sessionId && r.pid ? agentProcess(r.pid) : null;
+      if (!p) continue;
+      // pid reused by another program: Claude records its start in Linux clock ticks, so elsewhere
+      // compare against when the session started instead
+      if (p.ticks !== null && r.procStart && Number(r.procStart) !== p.ticks) continue;
+      if (p.ticks === null && Number(r.startedAt) && p.startMs > Number(r.startedAt) + 2000) continue;
       reg.set(r.sessionId, r);
     } catch { /* partial write */ }
   }
