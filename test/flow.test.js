@@ -267,7 +267,7 @@ for (const [label, impl] of procImpls) {
   test(`listAll (${label}): only sessions whose process is running; --all adds recently closed ones`, (t) => {
     const saved = proc.info;
     proc.info = impl;
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-flow-'));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-'));
     t.after(() => { proc.info = saved; fs.rmSync(home, { recursive: true, force: true }); });
     const put = (f, s) => { const p = path.join(home, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, s); return p; };
     const start = impl(process.pid).ticks ?? undefined; // what Claude Code records on Linux
@@ -298,7 +298,7 @@ for (const [label, impl] of procImpls) {
 test('listAll: a live pid running some other program is not an open session', (t) => {
   const saved = proc.info;
   proc.info = () => ({ startMs: 0, ticks: null, cmd: '/usr/bin/vim notes.txt' });
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-flow-'));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-'));
   t.after(() => { proc.info = saved; fs.rmSync(home, { recursive: true, force: true }); });
   fs.mkdirSync(path.join(home, 'co/session-state/s'), { recursive: true });
   fs.writeFileSync(path.join(home, 'co/session-state/s/inuse.123.lock'), '');

@@ -24,15 +24,15 @@ function resolveGitHost(root) {
   return host;
 }
 
-const HELP = `copilot-flow — live flow view of a GitHub Copilot CLI or Claude Code session
+const HELP = `agent-flow — live flow view of a GitHub Copilot CLI or Claude Code session
 
-usage: copilot-flow [options]
+usage: agent-flow [options]
   --cwd <dir>        folder to match sessions against (default: current folder)
   --session <id>     follow this session id (pinned), even if it is closed
   --all              also offer sessions closed in the last 24h (default: open ones only)
   --once             print a single frame and exit (no full-screen mode)
   --size <WxH>       frame size for --once (default: terminal size or 80x40)
-  --stream           emit JSON state snapshots on stdout (for copilot-flow-app);
+  --stream           emit JSON state snapshots on stdout (for agent-flow-app);
                      reads 'switch', 'select <id>', 'auto' and 'clear' lines on stdin
   --dump-unknown     list Copilot event types the adapter doesn't recognise, with a sample each
   -h, --help
@@ -113,7 +113,7 @@ function main(argv) {
     if (!cur) return null;
     const n = cur.adapter.unknown.size;
     if (!n) return null;
-    return `${cur.cand.source} ${cur.adapter.version || '?'}: ${n} unrecognised event type${n === 1 ? '' : 's'} — run copilot-flow --dump-unknown`;
+    return `${cur.cand.source} ${cur.adapter.version || '?'}: ${n} unrecognised event type${n === 1 ? '' : 's'} — run agent-flow --dump-unknown`;
   }
 
   function frame(width, height, tick) {
@@ -200,7 +200,7 @@ function main(argv) {
 
   // ---- full-screen live mode ---------------------------------------------------
   const out = process.stdout;
-  if (!out.isTTY) { console.error('copilot-flow: stdout is not a terminal (try --once)'); process.exit(1); }
+  if (!out.isTTY) { console.error('agent-flow: stdout is not a terminal (try --once)'); process.exit(1); }
   out.write('\x1b[?1049h\x1b[?25l\x1b[?7l'); // alt screen, hide cursor, no wrap
   let done = false;
   const restore = () => { if (done) return; done = true; out.write('\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l'); };

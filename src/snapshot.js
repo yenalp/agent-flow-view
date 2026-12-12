@@ -1,5 +1,5 @@
 'use strict';
-// State -> plain JSON for the GTK app (copilot-flow --stream). One snapshot per line.
+// State -> plain JSON for the GTK app (agent-flow --stream). One snapshot per line.
 const path = require('node:path');
 const { MAIN_COLOR, waitingOnAgents } = require('./state');
 

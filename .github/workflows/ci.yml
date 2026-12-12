@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Unit tests
+        run: node --test
+      - name: Terminal view renders a frame
+        run: ./bin/agent-flow --once --size 80x24
+      # /bin/bash: macOS's own bash 3.2 (Homebrew's bash 5 comes first on the runner's PATH)
+      - name: Shell scripts parse
+        run: /bin/bash -n install.sh && /bin/bash -n bin/agent-flow-toggle
+      - name: shellcheck
+        if: runner.os == 'Linux'
+        run: shellcheck install.sh bin/agent-flow-toggle
+      - name: install.sh (dry run, install, uninstall) in a scratch HOME
+        run: |
+          export HOME="$RUNNER_TEMP/home" && mkdir -p "$HOME"
+          /bin/bash ./install.sh --dry-run
+          test -z "$(ls -A "$HOME")"  # a dry run changes nothing
+          /bin/bash ./install.sh
+          test -L "$HOME/.local/bin/agent-flow" && test -L "$HOME/.local/bin/copilot-flow"
+          "$HOME/.local/bin/agent-flow" --help >/dev/null
+          if [ "$RUNNER_OS" = macOS ]; then
+            plutil -lint "$HOME/Applications/Agent Flow.app/Contents/Info.plist"
+            test -x "$HOME/Applications/Agent Flow.app/Contents/MacOS/agent-flow"
+          else
+            test -f "$HOME/.local/share/applications/agent-flow.desktop"
+          fi
+          /bin/bash ./install.sh --uninstall
+          test ! -e "$HOME/.local/bin/agent-flow"
+
+  app-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GTK 4 via Homebrew
+        run: brew install gtk4 libadwaita pygobject3 node
+      - name: App starts, and --toggle from a second launch closes it
+        run: |
+          "$(brew --prefix)/bin/python3" test/app-smoke.py

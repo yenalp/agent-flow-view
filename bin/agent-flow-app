@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""copilot-flow-app: native GTK 4 flow diagram of a GitHub Copilot CLI or Claude Code session.
+"""agent-flow-app: native GTK 4 flow diagram of a GitHub Copilot CLI or Claude Code session.
 
-Data comes from `copilot-flow --stream` (the same adapter + state code as the kitty
+Data comes from `agent-flow --stream` (the same adapter + state code as the kitty
 pane), so there is one place to fix when Copilot changes its log format.
-Uses only Arch system packages: gtk4, libadwaita, python-gobject, python-cairo.
+Needs gtk4, libadwaita and PyGObject with pycairo: Arch system packages on Linux,
+Homebrew (gtk4 libadwaita pygobject3) on macOS.
 
-  copilot-flow-app            open (or focus) the window for the current folder
-  copilot-flow-app --toggle   open, or close if already open (kitty ctrl+alt+g)
+  agent-flow-app            open (or focus) the window for the current folder
+  agent-flow-app --toggle   open, or close if already open (kitty ctrl+alt+g)
 """
 import glob
 import json
@@ -14,11 +15,20 @@ import math
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
 
-import gi
+try:
+    import gi
+except ImportError:
+    # macOS: /usr/bin/python3 is Apple's and has no GTK bindings; Homebrew's python has them
+    for py in ('/opt/homebrew/bin/python3', '/usr/local/bin/python3'):
+        if os.access(py, os.X_OK) and not os.environ.get('AGENT_FLOW_REEXEC'):
+            os.environ['AGENT_FLOW_REEXEC'] = '1'  # once only
+            os.execv(py, [py] + sys.argv)
+    sys.exit('agent-flow-app: PyGObject not found (Linux: python-gobject; macOS: brew install pygobject3)')
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 gi.require_version('Pango', '1.0')
@@ -34,9 +44,13 @@ import warnings  # noqa: E402
 warnings.filterwarnings('ignore', category=DeprecationWarning)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-FLOW = os.path.join(ROOT, 'bin', 'copilot-flow')
-APP_ID = 'local.copilotflow.App'
-CONF = os.path.join(GLib.get_user_config_dir(), 'copilot-flow', 'app.json')
+FLOW = os.path.join(ROOT, 'bin', 'agent-flow')
+APP_ID = 'io.github.yenalp.AgentFlow'
+CONF = os.path.join(GLib.get_user_config_dir(), 'agent-flow', 'app.json')
+OLD_CONF = os.path.join(GLib.get_user_config_dir(), 'copilot-flow', 'app.json')
+IS_MAC = sys.platform == 'darwin'
+# Pin on top and the saved position use X11 tools; GTK 4 can't do either itself, so macOS goes without.
+CAN_PIN = not IS_MAC
 
 # ---- palette (matches the power-flow look: navy panel, dark cards, white/amber dashes) ----
 BG = '#090c17'
@@ -98,7 +112,7 @@ _fonts = {}
 def font(size, bold=False, mono=False):
     k = (size, bold, mono)
     if k not in _fonts:
-        fam = 'JetBrains Mono, DejaVu Sans Mono, monospace' if mono else 'Inter, Noto Sans, DejaVu Sans, sans-serif'
+        fam = 'JetBrains Mono, Menlo, DejaVu Sans Mono, monospace' if mono else 'Inter, Helvetica Neue, Noto Sans, DejaVu Sans, sans-serif'
         fd = Pango.FontDescription.from_string(f'{fam} {size}px')
         fd.set_weight(Pango.Weight.BOLD if bold else Pango.Weight.NORMAL)
         _fonts[k] = fd
@@ -250,18 +264,23 @@ def find_node():
     n = shutil.which('node')
     if n:
         return n
-    cands = glob.glob(os.path.expanduser('~/.nvm/versions/node/*/bin/node')) + ['/usr/bin/node', '/usr/local/bin/node']
+    # apps started from Finder or a .desktop file don't get the shell's PATH
+    cands = glob.glob(os.path.expanduser('~/.nvm/versions/node/*/bin/node')) + [
+        '/opt/homebrew/bin/node', '/usr/local/bin/node', '/usr/bin/node']
     cands = [c for c in cands if os.access(c, os.X_OK)]
     cands.sort(key=lambda p: [int(x) for x in re.findall(r'\d+', p)])
     return cands[-1] if cands else None
 
 
 def load_conf():
-    try:
-        with open(CONF) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    # settings saved before the rename to agent-flow are picked up once, then saved under the new name
+    for path in (CONF, OLD_CONF):
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            pass
+    return {}
 
 
 def save_conf(c):
@@ -1616,7 +1635,7 @@ class FlowWindow(Adw.ApplicationWindow):
         super().__init__(application=app)
         self.cwd = cwd
         self.conf = load_conf()
-        self.set_title('Copilot Flow')
+        self.set_title('Agent Flow')
         self.set_default_size(self.conf.get('w', 1280), self.conf.get('h', 760))
         self.proc = None
         self.reader = None
@@ -1629,7 +1648,7 @@ class FlowWindow(Adw.ApplicationWindow):
         self.view.show_reqs = self.conf.get('requests', True)
 
         header = Adw.HeaderBar()
-        self.wtitle = Adw.WindowTitle(title='Copilot Flow', subtitle=tilde(cwd))
+        self.wtitle = Adw.WindowTitle(title='Agent Flow', subtitle=tilde(cwd))
         header.set_title_widget(self.wtitle)
         self.sessions_key = None
         self.picker = Gtk.MenuButton(label='Sessions')
@@ -1650,6 +1669,7 @@ class FlowWindow(Adw.ApplicationWindow):
         self.pin = Gtk.ToggleButton(label='Pin on top')
         self.pin.set_tooltip_text('Keep this window above other windows')
         self.pin.connect('toggled', lambda b: self.set_above(b.get_active()))
+        self.pin.set_visible(CAN_PIN)
         header.pack_end(self.pin)
         stats = Gtk.ToggleButton(label='Stats')
         stats.set_active(self.view.show_stats)
@@ -1676,7 +1696,7 @@ class FlowWindow(Adw.ApplicationWindow):
                 self.close()
             return True
         keys.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string('Escape'), Gtk.CallbackAction.new(escape)))
-        for accel in ('<Control>q', '<Control>w'):
+        for accel in ('<Control>q', '<Control>w') + (('<Meta>q', '<Meta>w') if IS_MAC else ()):
             keys.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(accel),
                                                Gtk.CallbackAction.new(lambda *a: self.close() or True)))
         keys.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string('c'),
@@ -1759,12 +1779,12 @@ class FlowWindow(Adw.ApplicationWindow):
         xid = self.xid()
         if xid and 'x' in self.conf and shutil.which('wmctrl'):
             subprocess.run(['wmctrl', '-i', '-r', str(xid), '-e', f'0,{self.conf["x"]},{self.conf["y"]},-1,-1'], check=False)
-        if self.conf.get('pinned'):
+        if CAN_PIN and self.conf.get('pinned'):
             self.pin.set_active(True)
         return False
 
     def on_close(self, *a):
-        c = {'w': self.get_width(), 'h': self.get_height(), 'stats': self.view.show_stats, 'requests': self.view.show_reqs, 'pinned': self.pin.get_active()}
+        c = {'w': self.get_width(), 'h': self.get_height(), 'stats': self.view.show_stats, 'requests': self.view.show_reqs, 'pinned': self.pin.get_active() if CAN_PIN else self.conf.get('pinned', False)}
         xid = self.xid()
         if xid and shutil.which('xdotool'):
             out = subprocess.run(['xdotool', 'getwindowgeometry', '--shell', str(xid)], capture_output=True, text=True).stdout
@@ -1776,17 +1796,17 @@ class FlowWindow(Adw.ApplicationWindow):
         self.stop_feed()
         return False
 
-    # -- `copilot-flow --stream` subprocess -------------------------------------------------
+    # -- `agent-flow --stream` subprocess -------------------------------------------------
     def start_feed(self):
         node = find_node()
         if not node:
-            self.toast('node not found (nvm, /usr/bin)')
+            self.toast('node not found (PATH, nvm, Homebrew, /usr/bin)')
             return
         flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
         try:
             self.proc = Gio.Subprocess.new([node, FLOW, '--stream', '--cwd', self.cwd], flags)
         except GLib.Error as e:
-            self.toast(f'could not start copilot-flow: {e.message}')
+            self.toast(f'could not start agent-flow: {e.message}')
             return
         self.reader = Gio.DataInputStream.new(self.proc.get_stdout_pipe())
         self.read_next()
@@ -1856,10 +1876,13 @@ class FlowApp(Adw.Application):
 
     def do_command_line(self, cmdline):
         args = cmdline.get_arguments()[1:]
-        cwd = cmdline.get_cwd() or os.getcwd()
         if '-h' in args or '--help' in args:
             cmdline.print_literal(__doc__ + '\n')
             return 0
+        self.handle(args, cmdline.get_cwd() or os.getcwd())
+        return 0
+
+    def handle(self, args, cwd):
         if self.win is not None:
             if '--toggle' in args:
                 self.win.close()
@@ -1872,6 +1895,82 @@ class FlowApp(Adw.Application):
         self.win.present()
         return 0
 
+    # GApplication keeps one instance over the D-Bus session bus. Stock macOS has no session bus,
+    # so there every launch would open another window; instead the first one listens on a socket
+    # and later launches (e.g. --toggle) hand it their arguments.
+    def listen(self):
+        self.service = Gio.SocketService()
+        self.conns = set()
+        try:
+            os.unlink(SOCK)  # left behind by one that didn't shut down cleanly
+        except OSError:
+            pass
+        try:
+            self.service.add_address(Gio.UnixSocketAddress.new(SOCK), Gio.SocketType.STREAM,
+                                     Gio.SocketProtocol.DEFAULT, None)
+        except GLib.Error:
+            return
+        self.service.connect('incoming', self.on_incoming)
+        self.service.start()
+
+    def on_incoming(self, service, conn, source):
+        self.conns.add(conn)
+        stream = Gio.DataInputStream.new(conn.get_input_stream())
+
+        def done(st, res):
+            try:
+                line, _ = st.read_line_finish_utf8(res)
+                req = json.loads(line or '{}')
+                self.handle(list(req.get('args') or []), req.get('cwd') or os.path.expanduser('~'))
+            except (GLib.Error, ValueError, TypeError):
+                pass
+            self.conns.discard(conn)
+            conn.close(None)
+        stream.read_line_async(GLib.PRIORITY_DEFAULT, None, done)
+        return True
+
+    def do_shutdown(self):
+        if getattr(self, 'service', None):
+            self.service.stop()
+            try:
+                os.unlink(SOCK)
+            except OSError:
+                pass
+        Adw.Application.do_shutdown(self)
+
+
+SOCK = os.path.join(GLib.get_user_runtime_dir(), 'agent-flow-app.sock')
+
+
+def forward(args, cwd):
+    """Hand args to an already running instance over SOCK; False if there isn't one."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2)
+    try:
+        s.connect(SOCK)
+        s.sendall((json.dumps({'args': args, 'cwd': cwd}) + '\n').encode())
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def main():
+    if '-h' in sys.argv[1:] or '--help' in sys.argv[1:]:
+        print(__doc__)
+        return 0
+    app = FlowApp()
+    try:
+        app.register(None)
+    except GLib.Error:
+        pass
+    if not app.get_is_remote() and app.get_dbus_connection() is None:
+        if forward(sys.argv[1:], os.getcwd()):
+            return 0
+        app.listen()
+    return app.run(sys.argv)
+
 
 if __name__ == '__main__':
-    sys.exit(FlowApp().run(sys.argv))
+    sys.exit(main())

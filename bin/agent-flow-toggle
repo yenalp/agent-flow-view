@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Toggle the agent-flow split in the active kitty tab. Works on Linux and macOS (bash 3.2, BSD tools).
+# Bound in kitty.conf:  map ctrl+alt+backslash launch --type=background --cwd=current <this script>
+# Uses kitty's remote-control socket (listen_on), never tty escape codes.
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+log="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
+log="${log%/}/agent-flow-toggle.log"
+exec 2>>"$log"
+stamp() { date '+%Y-%m-%dT%H:%M:%S%z'; }
+
+if [[ -z "${KITTY_LISTEN_ON:-}" ]]; then
+  # Fallback: the newest kitty socket in the usual places (kitty normally passes KITTY_LISTEN_ON).
+  # shellcheck disable=SC2012  # socket names are kitty-<pid>.sock, safe to ls
+  sock=$(ls -t "${XDG_RUNTIME_DIR:-/run/user/$UID}"/kitty-*.sock "${TMPDIR:-/tmp}"/kitty-*.sock /tmp/kitty-*.sock 2>/dev/null | head -1)
+  [[ -n "$sock" ]] && export KITTY_LISTEN_ON="unix:$sock"
+fi
+if [[ -z "${KITTY_LISTEN_ON:-}" ]]; then
+  echo "$(stamp) no kitty socket found (is listen_on set and kitty restarted?)" >&2
+  exit 1
+fi
+
+kitten=$(command -v kitten || echo /Applications/kitty.app/Contents/MacOS/kitten)
+
+# node from PATH, Homebrew or the newest nvm install (background launches may not get the shell's PATH)
+find_node() {
+  command -v node && return
+  local c
+  for c in /opt/homebrew/bin/node /usr/local/bin/node; do [[ -x "$c" ]] && { echo "$c"; return; }; done
+  # shellcheck disable=SC2012  # nvm paths have no newlines
+  ls -d "$HOME"/.nvm/versions/node/v*/bin/node 2>/dev/null |
+    awk '{ v = $0; sub(/.*\/v/, "", v); split(v, n, "."); printf "%06d%06d%06d %s\n", n[1], n[2], n[3], $0 }' |
+    sort | tail -1 | cut -d' ' -f2-
+}
+node_bin=$(find_node)
+if [[ -z "$node_bin" ]]; then
+  echo "$(stamp) node not found" >&2
+  exit 1
+fi
+
+# Is there already an agent-flow window in the active tab of the focused OS window?
+existing=$("$kitten" @ ls | "$node_bin" -e '
+  let s = ""; process.stdin.on("data", d => s += d).on("end", () => {
+    const all = JSON.parse(s);
+    const osw = all.find(w => w.is_focused) || all[0];
+    const tab = osw && osw.tabs.find(t => t.is_active);
+    const w = tab && tab.windows.find(w => w.user_vars && w.user_vars.agent_flow === "1");
+    process.stdout.write(w ? String(w.id) : "");
+  });')
+
+if [[ -n "$existing" ]]; then
+  "$kitten" @ close-window --match "id:$existing"
+else
+  "$kitten" @ launch --location=vsplit --cwd="$PWD" --title agent-flow --var agent_flow=1 \
+    --keep-focus "$node_bin" "$here/agent-flow"
+fi

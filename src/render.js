@@ -454,7 +454,7 @@ function drawCmdRow(cv, st, r, y, W, now, tick) {
 // ---- header / footer ----------------------------------------------------------------
 function drawHeader(cv, st, W, now, tick) {
   const { s } = st; const S = s.session;
-  let x = cv.put(1, 0, 'copilot-flow', C.accent, { b: true });
+  let x = cv.put(1, 0, 'agent-flow', C.accent, { b: true });
   x = cv.put(x, 0, '  │  ', C.rule);
   if (S.name) x = cv.put(x, 0, fit(S.name, Math.max(0, W - x - 30)), C.text, { b: true });
   const right = [S.model, S.startedAt ? fmtDur(now - S.startedAt) : ''].filter(Boolean).join(' · ');
@@ -504,7 +504,7 @@ function render(st, { width: W, height: H, now, tick, footer = {} }) {
     return cv.toLines();
   }
   if (!S.id) {
-    cv.put(1, 0, 'copilot-flow', C.accent, { b: true });
+    cv.put(1, 0, 'agent-flow', C.accent, { b: true });
     const mid = Math.floor(H / 2) - 2;
     cv.put(2, mid, fit('Waiting for a Copilot or Claude session in', W - 4), C.dim);
     cv.put(2, mid + 1, tailFit(tilde(footer.cwd || ''), W - 4), C.accent, { b: true });
