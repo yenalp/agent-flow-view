@@ -1,0 +1,1877 @@
+#!/usr/bin/env python3
+"""copilot-flow-app: native GTK 4 flow diagram of a GitHub Copilot CLI or Claude Code session.
+
+Data comes from `copilot-flow --stream` (the same adapter + state code as the kitty
+pane), so there is one place to fix when Copilot changes its log format.
+Uses only Arch system packages: gtk4, libadwaita, python-gobject, python-cairo.
+
+  copilot-flow-app            open (or focus) the window for the current folder
+  copilot-flow-app --toggle   open, or close if already open (kitty ctrl+alt+g)
+"""
+import glob
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+import gi
+gi.require_version('Gtk', '4.0')
+gi.require_version('Adw', '1')
+gi.require_version('Pango', '1.0')
+gi.require_version('PangoCairo', '1.0')
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango, PangoCairo  # noqa: E402
+try:
+    gi.require_version('GdkX11', '4.0')
+    from gi.repository import GdkX11  # noqa: F401  (gives surfaces get_xid())
+except (ValueError, ImportError):
+    GdkX11 = None
+import cairo  # noqa: E402
+import warnings  # noqa: E402
+warnings.filterwarnings('ignore', category=DeprecationWarning)
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+FLOW = os.path.join(ROOT, 'bin', 'copilot-flow')
+APP_ID = 'local.copilotflow.App'
+CONF = os.path.join(GLib.get_user_config_dir(), 'copilot-flow', 'app.json')
+
+# ---- palette (matches the power-flow look: navy panel, dark cards, white/amber dashes) ----
+BG = '#090c17'
+PANEL = '#121731'
+PANEL_EDGE = '#1d2445'
+CARD = '#0c1024'
+CARD_EDGE = '#2a3152'
+CHIP = '#151b36'
+TEXT = '#e9ecf5'
+SUB = '#8e95ad'
+FAINT = '#4b5272'
+TRACK = '#343a5c'
+DASH = '#eef0f8'
+AMBER = '#f5b31d'
+GREEN = '#3ddc84'
+RED = '#ff5e57'
+BLUE = '#6f8cff'
+WEB = '#4fd6e8'       # internet: globes, edges, pills
+OUT = '#ff4d6d'       # outside the session's repo
+PURPLE = '#a29bfe'
+TOOL_COLORS = {'bash': GREEN, 'view': '#4fd6e8', 'edit': '#ff9f43', 'create': '#feca57', 'apply_patch': '#ff9f43',
+               'grep': '#e056fd', 'glob': PURPLE, 'task': '#ff6b9d', 'ask_user': AMBER, 'skill': '#54a0ff'}
+FALLBACK = ['#7bed9f', '#70a1ff', '#eccc68', '#ff7f50', '#a4b0be']
+
+CARD_W_MIN, CARD_W_MAX, CARD_H = 160, 250, 86
+CLOUD_H, CLOUD_GAP = 64, 42
+REQ_MIN_W = 1150  # narrower than this, the request feed would squash the diagram
+FLASH_MS = 3000
+
+
+def rgb(h):
+    h = h.lstrip('#')
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+def mix(a, b, t):
+    x, y = rgb(a), rgb(b)
+    return '#' + ''.join(f'{round((x[i] + (y[i] - x[i]) * t) * 255):02x}' for i in range(3))
+
+
+def src(cr, color, alpha=1.0):
+    r, g, b = rgb(color)
+    cr.set_source_rgba(r, g, b, alpha)
+
+
+def rrect(cr, x, y, w, h, r):
+    r = max(0, min(r, w / 2, h / 2))
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
+    cr.close_path()
+
+
+_fonts = {}
+
+
+def font(size, bold=False, mono=False):
+    k = (size, bold, mono)
+    if k not in _fonts:
+        fam = 'JetBrains Mono, DejaVu Sans Mono, monospace' if mono else 'Inter, Noto Sans, DejaVu Sans, sans-serif'
+        fd = Pango.FontDescription.from_string(f'{fam} {size}px')
+        fd.set_weight(Pango.Weight.BOLD if bold else Pango.Weight.NORMAL)
+        _fonts[k] = fd
+    return _fonts[k]
+
+
+def text(cr, s, x, y, size=13, bold=False, color=TEXT, alpha=1.0, maxw=None, mono=False,
+         align='left', ellipsize='end', wrap=None, lines=None):
+    """Draw text with its top-left at (x, y). Returns (width, height)."""
+    layout = PangoCairo.create_layout(cr)
+    layout.set_font_description(font(size, bold, mono))
+    layout.set_text(str(s), -1)
+    if wrap:
+        layout.set_width(int(wrap * Pango.SCALE))
+        layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+        if lines:
+            layout.set_height(-lines)
+            layout.set_ellipsize(Pango.EllipsizeMode.END)
+    elif maxw is not None:
+        layout.set_width(int(max(1, maxw) * Pango.SCALE))
+        layout.set_ellipsize({'start': Pango.EllipsizeMode.START, 'middle': Pango.EllipsizeMode.MIDDLE}.get(ellipsize, Pango.EllipsizeMode.END))
+    w, h = layout.get_pixel_size()
+    if align == 'right':
+        x -= w
+    elif align == 'center':
+        x -= w / 2
+    src(cr, color, alpha)
+    cr.move_to(x, y)
+    PangoCairo.show_layout(cr, layout)
+    return w, h
+
+
+def text_size(cr, s, size=13, bold=False, mono=False):
+    layout = PangoCairo.create_layout(cr)
+    layout.set_font_description(font(size, bold, mono))
+    layout.set_text(str(s), -1)
+    return layout.get_pixel_size()
+
+
+def fmt_dur(ms):
+    if ms is None or ms < 0:
+        return ''
+    s = int(ms // 1000)
+    if s < 60:
+        return f'{s}s'
+    m = s // 60
+    if m < 60:
+        return f'{m}m {s % 60:02d}s'
+    return f'{m // 60}h {m % 60:02d}m'
+
+
+def fmt_secs(ms):
+    """Like fmt_dur, but with tenths for short waits."""
+    return f'{max(0, ms) / 1000:.1f}s' if ms < 60000 else fmt_dur(ms)
+
+
+def fmt_num(n):
+    if n >= 1e6:
+        return f'{n / 1e6:.1f}M'
+    if n >= 1e4:
+        return f'{round(n / 1e3)}k'
+    if n >= 1e3:
+        return f'{n / 1e3:.1f}k'
+    return str(n)
+
+
+def tilde(p):
+    home = os.path.expanduser('~')
+    return '~' + p[len(home):] if p and (p == home or p.startswith(home + '/')) else (p or '')
+
+
+def smooth(cr, pts, move=True):
+    """Smooth curve through points (midpoint quadratic smoothing: never overshoots)."""
+    if not pts:
+        return
+    if move:
+        cr.move_to(*pts[0])
+    else:
+        cr.line_to(*pts[0])
+    if len(pts) < 3:
+        for p in pts[1:]:
+            cr.line_to(*p)
+        return
+    cx, cy = pts[0]
+    for i in range(1, len(pts) - 1):
+        qx, qy = pts[i]
+        ex, ey = (pts[i][0] + pts[i + 1][0]) / 2, (pts[i][1] + pts[i + 1][1]) / 2
+        cr.curve_to(cx + 2 / 3 * (qx - cx), cy + 2 / 3 * (qy - cy), ex + 2 / 3 * (qx - ex), ey + 2 / 3 * (qy - ey), ex, ey)
+        cx, cy = ex, ey
+    cr.line_to(*pts[-1])
+
+
+def draw_globe(cr, cx, cy, r, color, spin=0.0, lw=1.2):
+    """A little world: outline, equator, two parallels, meridians that turn when spin moves."""
+    cr.save()
+    cr.arc(cx, cy, r, 0, 2 * math.pi)
+    cr.clip()
+    src(cr, color)
+    cr.set_line_width(lw)
+    for k in (-0.5, 0, 0.5):  # parallels
+        yy = cy + k * r
+        half = math.sqrt(max(0, r * r - (k * r) ** 2))
+        cr.move_to(cx - half, yy)
+        cr.line_to(cx + half, yy)
+        cr.stroke()
+    for i in range(3):  # meridians: ellipses whose width cycles = rotation
+        ph = (spin + i / 3) % 1
+        rx = abs(math.cos(ph * math.pi)) * r
+        if rx < 0.6:
+            cr.move_to(cx, cy - r)
+            cr.line_to(cx, cy + r)
+        else:
+            cr.save()
+            cr.translate(cx, cy)
+            cr.scale(rx / r, 1)
+            cr.arc(0, 0, r, 0, 2 * math.pi)
+            cr.restore()
+        cr.stroke()
+    cr.restore()
+    cr.arc(cx, cy, r, 0, 2 * math.pi)
+    src(cr, color)
+    cr.set_line_width(lw + 0.6)
+    cr.stroke()
+
+
+def cloud_path(cr, x, y, w, h):
+    """A cloud silhouette (union of a rounded base and three puffs) inside x, y, w, h."""
+    r = h * 0.30
+    cr.new_sub_path()
+    rrect(cr, x, y + h - 2 * r, w, 2 * r, r)
+    for fx, fy, fr in ((0.30, 0.52, 0.30), (0.55, 0.38, 0.38), (0.78, 0.56, 0.26)):
+        cr.new_sub_path()
+        cr.arc(x + w * fx, y + h * fy, h * fr, 0, 2 * math.pi)
+
+
+def draw_cloud(cr, x, y, w, h, color, fill, lw=1.6):
+    cr.save()
+    cr.set_fill_rule(cairo.FILL_RULE_WINDING)
+    cloud_path(cr, x - lw, y - lw, w + 2 * lw, h + 2 * lw)
+    src(cr, color)
+    cr.fill()
+    cloud_path(cr, x, y, w, h)
+    src(cr, fill)
+    cr.fill()
+    cr.restore()
+
+
+def find_node():
+    n = shutil.which('node')
+    if n:
+        return n
+    cands = glob.glob(os.path.expanduser('~/.nvm/versions/node/*/bin/node')) + ['/usr/bin/node', '/usr/local/bin/node']
+    cands = [c for c in cands if os.access(c, os.X_OK)]
+    cands.sort(key=lambda p: [int(x) for x in re.findall(r'\d+', p)])
+    return cands[-1] if cands else None
+
+
+def load_conf():
+    try:
+        with open(CONF) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_conf(c):
+    try:
+        os.makedirs(os.path.dirname(CONF), exist_ok=True)
+        with open(CONF, 'w') as f:
+            json.dump(c, f)
+    except OSError:
+        pass
+
+
+# ---- animated scene nodes ------------------------------------------------------------
+class Node:
+    def __init__(self, key, kind):
+        self.key, self.kind = key, kind
+        self.x = self.y = None
+        self.tx = self.ty = 0.0
+        self.w = self.h = 0.0
+        self.tw = self.th = 0.0
+        self.a, self.ta = 0.0, 1.0
+        self.data = None
+        self.color = TEXT
+
+    def step(self, k):
+        if self.x is None:  # first appearance: slide in from the right, fade up
+            self.x, self.y, self.w, self.h = self.tx + 40, self.ty, self.tw, self.th
+        self.x += (self.tx - self.x) * k
+        self.y += (self.ty - self.y) * k
+        self.w += (self.tw - self.w) * k
+        self.h += (self.th - self.h) * k
+        self.a += (self.ta - self.a) * k * 0.8
+        return abs(self.tx - self.x) + abs(self.ty - self.y) + abs(self.th - self.h) + abs(self.ta - self.a) * 100 > 0.5
+
+
+# ---- the canvas ------------------------------------------------------------------------
+class FlowView(Gtk.DrawingArea):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.snap = None
+        self.nodes = {}
+        self.hits = []
+        self.mouse = None
+        self.show_stats = True
+        self.show_reqs = True
+        self.req_open = None    # id of the expanded request row
+        self.req_anchor = None  # id of the top row when scrolled back; None = follow live
+        self.side = self.reqs = None
+        self.t0 = time.monotonic()
+        self.last_tick = self.t0
+        self.last_draw = 0
+        self.animating = True
+        self.set_draw_func(self.on_draw)
+        self.add_tick_callback(self.on_tick)
+        motion = Gtk.EventControllerMotion()
+        motion.connect('motion', lambda c, x, y: self._set_mouse((x, y)))
+        motion.connect('leave', lambda c: self._set_mouse(None))
+        self.add_controller(motion)
+        click = Gtk.GestureClick()
+        click.connect('released', self.on_click)
+        self.add_controller(click)
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL | Gtk.EventControllerScrollFlags.DISCRETE)
+        scroll.connect('scroll', self.on_scroll)
+        self.add_controller(scroll)
+
+    def on_scroll(self, ctl, dx, dy):
+        if not self.mouse or not self.reqs:
+            return False
+        x, y, w, h = self.reqs
+        if not (x <= self.mouse[0] <= x + w and y <= self.mouse[1] <= y + h):
+            return False
+        ids = [r['id'] for r in (self.snap or {}).get('requests') or []]
+        if ids:
+            i = ids.index(self.req_anchor) if self.req_anchor in ids else 0
+            i = max(0, min(len(ids) - 1, i + (1 if dy > 0 else -1)))
+            self.req_anchor = ids[i] if i else None
+            self.queue_draw()
+        return True
+
+    def _set_mouse(self, m):
+        self.mouse = m
+        self.queue_draw()
+
+    def set_snapshot(self, snap):
+        old = ((self.snap or {}).get('session') or {}).get('id')
+        if old != (snap.get('session') or {}).get('id'):
+            self.req_open = self.req_anchor = None
+        self.snap = snap
+        self.queue_draw()
+
+    # -- animation clock: smooth when something moves, ~2 fps when idle
+    def on_tick(self, widget, clock):
+        t = time.monotonic()
+        dt = min(0.1, t - self.last_tick)
+        self.last_tick = t
+        k = 1 - math.exp(-dt * 9)
+        moving = False
+        for key in list(self.nodes):
+            n = self.nodes[key]
+            if n.step(k):
+                moving = True
+            if n.ta == 0 and n.a < 0.02:
+                del self.nodes[key]
+        live = self._is_live()
+        interval = 1 / 45 if (moving or live) else 0.5
+        if t - self.last_draw >= interval:
+            self.last_draw = t
+            self.queue_draw()
+        return GLib.SOURCE_CONTINUE
+
+    def _is_live(self):
+        s = self.snap
+        if not s or not s.get('session'):
+            return True  # breathing "waiting" indicator
+        if s['session'].get('mode') in ('run', 'wait'):
+            return True
+        if any(a['status'] == 'running' or a.get('waiting') for a in s['agents']):
+            return True
+        if any(c['status'] == 'running' for c in s['cmds']):
+            return True
+        cl = s.get('cloud')
+        if cl and (cl['inflight'] or any(h['inflight'] for h in cl['helpers'])):
+            return True
+        now = time.time() * 1000
+        return any(now - d['lastAt'] < FLASH_MS for d in s['dirs'])
+
+    def on_click(self, gesture, n, x, y):
+        for (hx, hy, hw, hh, kind, payload) in reversed(self.hits):
+            if hx <= x <= hx + hw and hy <= y <= hy + hh:
+                if kind == 'cmd':
+                    Gdk.Display.get_default().get_clipboard().set(payload['command'])
+                    self.win.toast('Command copied to clipboard')
+                elif kind == 'req':
+                    self.req_open = None if self.req_open == payload['id'] else payload['id']
+                    self.queue_draw()
+                elif kind == 'req_live':
+                    self.req_anchor = None
+                    self.queue_draw()
+                elif kind == 'copilot' and payload.get('cwd'):
+                    Gdk.Display.get_default().get_clipboard().set(payload['cwd'])
+                    self.win.toast('Folder path copied')
+                return
+
+    # -- layout --------------------------------------------------------------------------
+    def node(self, key, kind):
+        n = self.nodes.get(key)
+        if not n:
+            n = self.nodes[key] = Node(key, kind)
+        n.ta = 1.0
+        return n
+
+    def layout(self, W, H, now):
+        s = self.snap
+        m = 14
+        # right-hand column(s): side by side when wide, stacked when not
+        want_reqs, want_stats = self.show_reqs and W >= REQ_MIN_W, self.show_stats and W >= 980
+        both = want_reqs and want_stats
+        stats_w = 360 + m + 300 if both and W >= 1500 else 360 if want_reqs else 300 if want_stats else 0
+        strip_h = 140 if H >= 460 else 0
+        pw = W - 2 * m - (stats_w + m if stats_w else 0)
+        ph = H - 2 * m - (strip_h + m if strip_h else 0)
+        self.panel = (m, m, pw, ph)
+        self.strip = (m, H - m - strip_h, pw, strip_h) if strip_h else None
+        col = (W - m - stats_w, m, stats_w, H - 2 * m)
+        self.side = col if want_stats and not want_reqs else None
+        self.reqs = col if want_reqs else None
+        if both and W >= 1500:
+            self.reqs = (col[0], m, 360, col[3])
+            self.side = (W - m - 300, m, 300, col[3])
+        elif both and col[3] >= 296 + m + 200:
+            self.side = (col[0], m, stats_w, 296)  # counters only, no tool bars
+            self.reqs = (col[0], m + 296 + m, stats_w, col[3] - 296 - m)
+
+        for n in self.nodes.values():
+            n.ta = 0.0  # anything not re-placed below fades out
+        if not s or not s.get('session'):
+            return
+
+        px, py = m, m
+        pad = 26
+        top, bottom = py + 52, py + ph - 22
+        avail_w = pw - 2 * pad
+        tool_w = 170 if (s['agents'] and any(c.get('agent') for c in s.get('calls', []))) else 0
+        self.tool_w = tool_w
+        card_w = max(CARD_W_MIN, min(CARD_W_MAX, (avail_w - tool_w - 3 * 70) / 4))
+        gap = max(28, min(150, (avail_w - tool_w - 4 * card_w) / 3))
+        colx = [px + pad + i * (card_w + gap) for i in range(3)]
+        colx.append(colx[2] + card_w + gap + tool_w)
+
+        # agents column
+        agents = s['agents']
+        vgap = 16
+        ah = CARD_H
+        if len(agents) * (CARD_H + vgap) - vgap > bottom - top:  # crowded: compact cards
+            ah, vgap = 58, 10
+        fit = max(0, int((bottom - top + vgap) // (ah + vgap)))
+        hidden = 0
+        if len(agents) > fit:
+            ranked = sorted(agents, key=lambda a: (a['status'] != 'running', -a['startedAt']))
+            keep = {a['id'] for a in ranked[:max(0, fit - 1)]}
+            hidden = len(agents) - len(keep)
+            agents = [a for a in agents if a['id'] in keep]
+        self.hidden_agents = hidden
+        block = len(agents) * ah + max(0, len(agents) - 1) * vgap
+        y0 = top + max(0, (bottom - top - block) / 2)
+        cy = (y0 + block / 2) if agents else (top + (bottom - top) / 2)
+        main_y = max(top, cy - CARD_H / 2)
+        # the model API cloud sits above Copilot's card: make room for it
+        cloud = s.get('cloud')
+        need = CLOUD_H + CLOUD_GAP
+        if cloud and top + need + CARD_H + 30 <= bottom:
+            main_y = min(max(main_y, top + need), max(top + need, bottom - CARD_H - 96))
+        else:
+            cloud = None
+
+        you = self.node('you', 'you')
+        you.tx, you.ty, you.tw, you.th = colx[0], main_y, card_w, CARD_H
+        cop = self.node('copilot', 'copilot')
+        cop.tx, cop.ty, cop.tw, cop.th = colx[1], main_y, card_w, CARD_H
+        shown_ids = []
+        for i, a in enumerate(agents):
+            n = self.node('agent:' + a['id'], 'agent')
+            n.data, n.color = a, a['color']
+            n.tx, n.ty, n.tw, n.th = colx[2], y0 + i * (ah + vgap), card_w, ah
+            shown_ids.append(a['id'])
+        you.data = cop.data = s['session']
+        if cloud:
+            cn = self.node('cloud', 'cloud')
+            cn.data, cn.color = cloud, WEB
+            cw = max(card_w + 16, 296)  # grows left over the You column (it sits above it)
+            cn.tx, cn.ty, cn.tw, cn.th = max(px + pad, colx[1] + card_w + 8 - cw), main_y - need, cw, CLOUD_H
+            self.layout_flights(s, cn, colx[1] + card_w / 2, colx[1] + card_w + gap - 10, now)
+
+        # folders column: grouped by the agent that last touched them, near that agent.
+        # With no agents on screen, folders move into the agent column and get wider.
+        fx = colx[3] if agents else colx[2]
+        folder_w = max(150, min(360, px + pw - pad - fx))
+        owners = ['copilot'] + ['agent:' + i for i in shown_ids]
+        cmds_by_dir = {}
+        for c in s['cmds']:
+            cmds_by_dir.setdefault(c['dir'], []).append(c)
+
+        def owner_of(d):
+            return 'agent:' + d['agent'] if d['agent'] in shown_ids else 'copilot'
+
+        def fh(d):
+            k = min(3, len(cmds_by_dir.get(d['path'], [])))
+            more = 1 if len(cmds_by_dir.get(d['path'], [])) > 3 else 0
+            return 46 + 28 * k + 18 * more
+
+        # one column of items: folders (inside repo, then outside) and web globes, by owner
+        items = [{'kind': 'dir', 'key': 'dir:' + d['path'], 'd': d, 'h': fh(d), 'lastAt': d['lastAt'],
+                  'running': any(c['status'] == 'running' for c in cmds_by_dir.get(d['path'], []))} for d in s['dirs']]
+        items += [{'kind': 'web', 'key': 'web:' + w['host'], 'd': w, 'h': 50, 'lastAt': w['lastAt'], 'running': w['running']}
+                  for w in s.get('web', [])]
+        fgap = 10
+        chosen, used = [], 0
+        for it in sorted(items, key=lambda i: (not i['running'], i['kind'] != 'web', -i['lastAt'])):  # live + web first
+            if used + it['h'] + (fgap if chosen else 0) > bottom - top:
+                continue
+            chosen.append(it)
+            used += it['h'] + (fgap if len(chosen) > 1 else 0)
+        self.hidden_dirs = sum(1 for i in items if i['kind'] == 'dir') - sum(1 for i in chosen if i['kind'] == 'dir')
+        rank = lambda it: (owners.index(owner_of(it['d'])),
+                           2 if it['kind'] == 'web' else (1 if it['d'].get('outside') else 0),
+                           it['d'].get('rel') or it['d'].get('host'))
+        chosen.sort(key=rank)
+        ys, prev = [], top - fgap
+        for it in chosen:
+            o = self.nodes[owner_of(it['d'])]
+            want = o.ty + CARD_H / 2 - it['h'] / 2
+            y = max(want, prev + fgap)
+            ys.append(y)
+            prev = y + it['h']
+        over = prev - bottom
+        if over > 0:
+            shift = min(over, (ys[0] - top) if ys else 0)
+            ys = [y - shift for y in ys]
+        for it, y in zip(chosen, ys):
+            d, own = it['d'], owner_of(it['d'])
+            n = self.node(it['key'], it['kind'])
+            if it['kind'] == 'dir':
+                n.data = dict(d, cmds=cmds_by_dir.get(d['path'], []), owner=own)
+                n.color = OUT if d.get('outside') else (self.nodes[own].color if own != 'copilot' else s.get('mainColor', '#ff9f43'))
+            else:
+                n.data = dict(d, owner=own)
+                n.color = WEB
+            n.tx, n.ty, n.tw, n.th = fx, y, folder_w, it['h']
+            quiet = now - it['lastAt'] > 60000 and not it['running']
+            n.ta = 0.5 if quiet else 1.0
+
+        # tool capsules: agents' tools split out to the right (above + below the middle, which stays
+        # free for folder edges); Copilot's own tools branch down from its card.
+        by_owner = {}
+        for c in s.get('calls', []):
+            if c.get('agent'):
+                if c['agent'] not in shown_ids:
+                    continue
+                by_owner.setdefault('agent:' + c['agent'], []).append(c)
+            else:
+                by_owner.setdefault('copilot', []).append(c)
+        self.call_more = {}
+        for key, lst in by_owner.items():
+            o = self.nodes[key]
+            lst = sorted(lst, key=lambda c: (c['status'] != 'running', -c['startedAt']))
+            if key == 'copilot':
+                cap_w = max(110, o.tw - 72)
+                pos = [(o.tx + 30, o.ty + o.th + 14 + i * 28) for i in range(3)]
+            else:
+                if not tool_w:
+                    continue
+                cap_w = tool_w - 30
+                pos = [(o.tx + o.tw + 24, o.ty + 3), (o.tx + o.tw + 24, o.ty + o.th - 25)]
+            self.call_more[key] = sum(1 for c in lst[len(pos):] if c['status'] == 'running')
+            for c, (cx, cy) in zip(lst, pos):
+                n = self.node('call:' + c['id'], 'call')
+                if n.x is None:  # pop out of the parent card
+                    n.x = o.tx + (o.tw / 2 if key == 'copilot' else o.tw)
+                    n.y = o.ty + (o.th if key == 'copilot' else o.th / 2 - 11)
+                    n.w, n.h = 24, 22
+                n.data = dict(c, owner=key)
+                n.color = TOOL_COLORS.get(c['name'], FALLBACK[sum(map(ord, c['name'])) % len(FALLBACK)])
+                n.tx, n.ty, n.tw, n.th = cx, cy, cap_w, 22
+                if c['status'] != 'running':
+                    n.ta = max(0.0, 1 - (now - (c.get('endedAt') or now)) / 4000)
+
+    def layout_flights(self, s, cloud, mid, right_edge, now):
+        """Capsules for model requests in flight, either side of the line between the card and the cloud."""
+        live, done = [], []
+        for r in s.get('requests') or []:
+            if r['kind'] != 'model':
+                continue
+            if r['status'] == 'running':
+                live.append(r)
+            elif r['status'] == 'ok' and now - r['endedAt'] < 4000:
+                done.append(r)
+        busy = {r['agent'] for r in live}
+        shown = []
+        for r in live + done:
+            if r['status'] != 'running':
+                if r['agent'] in busy:
+                    continue  # that agent has already sent its next one
+                busy.add(r['agent'])
+            took = fmt_dur(now - r['at']) if r['status'] == 'running' else fmt_secs(r['endedAt'] - r['at'])
+            shown.append({'id': r['id'], 'name': '↑ ' + r['who'], 'target': f'{took} · {r["text"]}', 'status': r['status'],
+                          'startedAt': r['at'], 'endedAt': r['endedAt']})
+        for h in s['cloud']['helpers']:  # Copilot's small side models
+            if h['inflight']:
+                shown.insert(len(live), {'id': 'helper ' + h['model'], 'name': '↑ helper', 'target': h['model'], 'status': 'running',
+                                         'startedAt': h['lastAt'], 'endedAt': None})
+        rw = min(230, right_edge - mid - 16)
+        lw = min(230, mid - 16 - cloud.tx)
+        slots = [(mid + 16, rw), (mid - 16 - lw, lw)]
+        if rw < 190:
+            slots.reverse()  # cramped: use the roomier left side first
+        if len(shown) > len(slots):
+            rest = shown[1:]
+            shown = [shown[0], {'id': 'more', 'name': f'+{len(rest)}', 'target': 'more',
+                                'status': 'running', 'startedAt': min(c['startedAt'] for c in rest), 'endedAt': None}]
+        for c, (x, w) in zip(shown, slots):
+            n = self.node(f'flight:{c["id"]}', 'flight')
+            y = cloud.ty + CLOUD_H + (CLOUD_GAP - 22) / 2
+            if n.x is None:  # pop out of the line
+                n.x, n.y, n.w, n.h = mid - 12, y, 24, 22
+            n.data, n.color = c, WEB
+            n.tx, n.ty, n.tw, n.th = x, y, w, 22
+            if c['endedAt']:
+                n.ta = max(0.0, 1 - (now - c['endedAt']) / 4000)
+
+    # -- drawing ------------------------------------------------------------------------
+    def on_draw(self, area, cr, W, H):
+        now = time.time() * 1000
+        t = time.monotonic() - self.t0
+        self.hits = []
+        self.layout(W, H, now)
+        src(cr, BG)
+        cr.paint()
+        px, py, pw, ph = self.panel
+        rrect(cr, px, py, pw, ph, 14)
+        src(cr, PANEL)
+        cr.fill_preserve()
+        src(cr, PANEL_EDGE)
+        cr.set_line_width(1)
+        cr.stroke()
+
+        s = self.snap
+        if not s or not s.get('session'):
+            self.draw_empty(cr, now, t)
+            return
+        self.draw_panel_header(cr, s, now, t)
+        self.label_rects = []
+        self.draw_edges(cr, s, now, t)
+        self.draw_call_links(cr, now, t)
+        for n in sorted(self.nodes.values(), key=lambda n: {'dir': 1, 'web': 1, 'call': 2, 'flight': 2}.get(n.kind, 0)):
+            if n.a < 0.01 or n.x is None:
+                continue
+            cr.push_group()
+            if n.kind == 'dir':
+                self.draw_folder(cr, n, now, t)
+            elif n.kind == 'web':
+                self.draw_web(cr, n, now, t)
+            elif n.kind in ('call', 'flight'):
+                self.draw_call(cr, n, now, t)
+            elif n.kind == 'cloud':
+                self.draw_cloud_node(cr, n, now, t)
+            else:
+                self.draw_card(cr, n, s, now, t)
+            cr.pop_group_to_source()
+            cr.paint_with_alpha(min(1, n.a))
+        if getattr(self, 'hidden_agents', 0):
+            a = [n for n in self.nodes.values() if n.kind == 'agent' and n.ta > 0]
+            if a:
+                last = max(a, key=lambda n: n.ty)
+                text(cr, f'+{self.hidden_agents} more agents', last.x, last.y + last.h + 4, 12, color=FAINT)
+        if not s['dirs'] and not s['agents'] and not s.get('web') and (s.get('stats') or {}).get('dirsTotal'):
+            cop = self.nodes.get('copilot')
+            if cop and cop.x is not None:
+                text(cr, 'folders appear here as it works · cleared at each new prompt', cop.x + cop.w + 40, cop.y + cop.h / 2 - 26, 12, color=FAINT)
+        if getattr(self, 'hidden_dirs', 0):
+            text(cr, f'+{self.hidden_dirs} quieter folders', px + pw - 26, py + ph - 20, 12, color=FAINT, align='right')
+        if self.strip:
+            self.draw_activity(cr, s, now, t)
+        if self.side:
+            self.draw_side(cr, s, now)
+        if self.reqs:
+            self.draw_requests(cr, s, now, t)
+        self.draw_tooltip(cr, W, H, now)
+
+    def draw_empty(self, cr, now, t):
+        px, py, pw, ph = self.panel
+        cx, cy = px + pw / 2, py + ph / 2
+        pulse = 0.5 + 0.5 * math.sin(t * 2.2)
+        for i in range(3):
+            cr.arc(cx, cy - 46, 10 + i * 9 + pulse * 6, 0, 2 * math.pi)
+            src(cr, BLUE, 0.25 - i * 0.07)
+            cr.set_line_width(2)
+            cr.stroke()
+        cr.arc(cx, cy - 46, 6, 0, 2 * math.pi)
+        src(cr, BLUE)
+        cr.fill()
+        text(cr, 'Waiting for a Copilot or Claude Code session in', cx, cy, 15, color=SUB, align='center')
+        text(cr, tilde((self.snap or {}).get('cwd') or self.win.cwd), cx, cy + 24, 16, True, align='center')
+        text(cr, 'Start `copilot` or `claude` there.', cx, cy + 54, 12, color=FAINT, align='center')
+
+    def draw_panel_header(self, cr, s, now, t):
+        px, py, pw, ph = self.panel
+        S = s['session']
+        main = s.get('mainColor', '#ff9f43')
+        w, _ = text(cr, 'Flow', px + 22, py + 16, 15, True)
+        text(cr, tilde(S.get('cwd') or ''), px + 22 + w + 12, py + 18, 13, color=SUB, maxw=pw * 0.45, ellipsize='start')
+        # legend + waiting pill, right-aligned
+        x = px + pw - 22
+        if S.get('mode') == 'wait' or any(a.get('waiting') for a in s['agents']):
+            label = '●  Waiting on you'
+            tw, th = text_size(cr, label, 13, True)
+            pulse = 0.55 + 0.45 * math.sin(t * 5)
+            rrect(cr, x - tw - 24, py + 11, tw + 24, 26, 13)
+            src(cr, AMBER, 0.18 + 0.2 * pulse)
+            cr.fill()
+            text(cr, label, x - 12, py + 16, 13, True, AMBER, align='right')
+            x -= tw + 36
+        out_n = sum(1 for d in s['dirs'] if d.get('outside'))
+        web_n = len(s.get('web', []))
+        web_live = any(w['running'] for w in s.get('web', []))
+        for label, col, live, icon in (('outside repo', OUT, False, 'warn') if out_n else (None,) * 4,
+                                        ('web', WEB, web_live, 'globe') if web_n else (None,) * 4):
+            if not label:
+                continue
+            label = f'{out_n if icon == "warn" else web_n} {label}'
+            tw, th = text_size(cr, label, 13, True)
+            pulse = 0.55 + 0.45 * math.sin(t * 5) if live else 1
+            rrect(cr, x - tw - 40, py + 11, tw + 40, 26, 13)
+            src(cr, col, 0.14 + 0.12 * pulse)
+            cr.fill()
+            if icon == 'globe':
+                draw_globe(cr, x - tw - 24, py + 24, 7.5, col, t if live else 0)
+            else:
+                text(cr, '⚠', x - tw - 24, py + 15, 13, True, col, align='center')
+            text(cr, label, x - 12, py + 16, 13, True, col, align='right')
+            x -= tw + 52
+        items = [('main', main, True)] + [(a.get('title') or a['name'], a['color'], a['status'] == 'running') for a in s['agents']]
+        for name, col, on in reversed(items[:6]):
+            tw, _ = text_size(cr, name, 12)
+            if x - tw - 20 < px + pw * 0.5:
+                break
+            text(cr, name, x, py + 18, 12, color=TEXT if on else SUB, align='right')
+            rrect(cr, x - tw - 16, py + 20, 10, 10, 3)
+            src(cr, col, 1 if on else 0.45)
+            cr.fill()
+            x -= tw + 30
+        if s.get('warn'):
+            text(cr, '⚠ ' + s['warn'], px + 22, py + ph - 22, 11, color=AMBER, maxw=pw * 0.6)
+
+    # -- edges: orthogonal polylines with rounded corners, animated dashes --------------------
+    @staticmethod
+    def ortho(x1, y1, x2, y2, bx=None):
+        bx = (x1 + x2) / 2 if bx is None else bx
+        if abs(y1 - y2) < 1:
+            return [(x1, y1), (x2, y2)]
+        return [(x1, y1), (bx, y1), (bx, y2), (x2, y2)]
+
+    @staticmethod
+    def poly(cr, pts, R=14):
+        cr.move_to(*pts[0])
+        for i in range(1, len(pts) - 1):
+            (ax, ay), (px_, py_), (bx, by) = pts[i - 1], pts[i], pts[i + 1]
+            l1, l2 = math.hypot(px_ - ax, py_ - ay), math.hypot(bx - px_, by - py_)
+            if l1 < 0.5 or l2 < 0.5:
+                continue
+            r = min(R, l1 / 2, l2 / 2)
+            cr.line_to(px_ - (px_ - ax) / l1 * r, py_ - (py_ - ay) / l1 * r)
+            cr.curve_to(px_, py_, px_, py_, px_ + (bx - px_) / l2 * r, py_ + (by - py_) / l2 * r)
+        cr.line_to(*pts[-1])
+
+    def draw_edge(self, cr, pts, alpha, mode, color, t, label=None, reverse=False, idle_col=None):
+        if alpha < 0.02 or len(pts) < 2:
+            return
+        cr.save()
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        if mode in ('wait', 'flow'):  # soft glow under the line
+            pulse = 0.5 + 0.5 * math.sin(t * 5)
+            self.poly(cr, pts)
+            src(cr, AMBER if mode == 'wait' else color, ((0.10 + 0.16 * pulse) if mode == 'wait' else 0.12) * alpha)
+            cr.set_line_width(10 if mode == 'wait' else 8)
+            cr.stroke()
+        self.poly(cr, pts)
+        src(cr, TRACK, 0.9 * alpha)
+        cr.set_line_width(3)
+        cr.stroke()
+        self.poly(cr, pts)
+        if mode == 'idle':
+            cr.set_dash([9, 8], 0)
+            src(cr, mix(idle_col, TRACK, 0.35) if idle_col else mix(DASH, TRACK, 0.55), alpha)
+        else:
+            off = (t * 26) % 17
+            cr.set_dash([9, 8], off if reverse else -off)
+            src(cr, AMBER if mode == 'wait' else color, alpha)
+        cr.set_line_width(3)
+        cr.stroke()
+        cr.restore()
+        if label:
+            # label beside the longest vertical run, or above a straight line
+            segs = [(pts[i], pts[i + 1]) for i in range(len(pts) - 1)]
+            vert = [sg for sg in segs if abs(sg[0][0] - sg[1][0]) < 1 and abs(sg[0][1] - sg[1][1]) > 30]
+            tw, th = text_size(cr, label, 12, True)
+            if vert:
+                (ax, ay), (bx, by) = max(vert, key=lambda sg: abs(sg[0][1] - sg[1][1]))
+                bxx, byy = ax + 10, (ay + by) / 2 - th / 2 - 3
+            else:
+                (ax, ay), (bx, by) = max(segs, key=lambda sg: abs(sg[0][0] - sg[1][0]))
+                bxx, byy = (ax + bx) / 2 - tw / 2 - 7, ay - th - 12
+            box = (bxx, byy, tw + 14, th + 6)
+            if not vert and abs(bx - ax) < tw + 30:
+                return  # straight run too short for the label
+            if vert and abs(by - ay) < th + 16:
+                return
+            def hit(r1, r2):
+                return r1[0] < r2[0] + r2[2] and r2[0] < r1[0] + r1[2] and r1[1] < r2[1] + r2[3] and r2[1] < r1[1] + r1[3]
+            blockers = self.label_rects + [(n.tx, n.ty, n.tw, n.th) for n in self.nodes.values() if n.ta > 0]
+            if any(hit(box, r) for r in blockers):
+                return
+            self.label_rects.append(box)
+            rrect(cr, bxx, byy, tw + 14, th + 6, 6)
+            src(cr, PANEL, 0.92 * alpha)
+            cr.fill()
+            text(cr, label, bxx + 7, byy + 3, 12, True, TEXT, alpha)
+
+    def draw_edges(self, cr, s, now, t):
+        S = s['session']
+        main = s.get('mainColor', '#ff9f43')
+        you, cop = self.nodes.get('you'), self.nodes.get('copilot')
+        ok = lambda n: n is not None and n.x is not None
+        mid = lambda n: n.y + n.h / 2
+        cl = self.nodes.get('cloud')
+        if ok(cl) and ok(cop) and cl.ta > 0:
+            d = cl.data
+            pts = [(cop.x + cop.w / 2, cop.y), (cop.x + cop.w / 2, cl.y + cl.h)]
+            al = min(cl.a, cop.a)
+            n_in = len(d['inflight']) + sum(h['inflight'] for h in d['helpers'])
+            if n_in:
+                self.draw_edge(cr, pts, al, 'flow', WEB, t, reverse=True)
+            else:
+                self.draw_edge(cr, pts, al, 'idle', WEB, t, idle_col=WEB)
+            for n in self.nodes.values():  # stubs joining the in-flight capsules to the line
+                if n.kind == 'flight' and ok(n) and n.a > 0.02:
+                    lx = pts[0][0]
+                    cr.move_to(lx, mid(n))
+                    cr.line_to(n.x if n.x > lx else min(lx, n.x + n.w), mid(n))
+                    src(cr, n.color, 0.7 * n.a)
+                    cr.set_line_width(2)
+                    cr.stroke()
+        if ok(you) and ok(cop):
+            pts = self.ortho(you.x + you.w, mid(you), cop.x, mid(cop))
+            al = min(you.a, cop.a)
+            if S.get('mainWaiting'):
+                self.draw_edge(cr, pts, al, 'wait', AMBER, t, 'needs your answer', reverse=True)
+            elif S.get('mode') == 'run':
+                self.draw_edge(cr, pts, al, 'flow', DASH, t, 'working on your prompt')
+            else:
+                self.draw_edge(cr, pts, al, 'idle', DASH, t)
+        agents = [n for n in self.nodes.values() if n.kind == 'agent' and n.ta > 0 and ok(n)]
+        for n in agents:
+            if not ok(cop):
+                break
+            a = n.data
+            pts = self.ortho(cop.x + cop.w, mid(cop), n.x, mid(n), bx=n.x - 34)
+            al = min(cop.a, n.a)
+            if a.get('waiting'):
+                self.draw_edge(cr, pts, al, 'wait', AMBER, t, 'needs approval')
+            elif a['status'] == 'running':
+                self.draw_edge(cr, pts, al, 'flow', a['color'], t, a.get('lastTool'))
+            else:
+                self.draw_edge(cr, pts, al, 'idle', a['color'], t)
+        agent_top = min((n.y for n in agents), default=None)
+        agent_bot = max((n.y + n.h for n in agents), default=None)
+        for n in list(self.nodes.values()):
+            if n.kind not in ('dir', 'web') or n.ta <= 0 or not ok(n):
+                continue
+            d = n.data
+            o = self.nodes.get(d['owner'])
+            if not ok(o):
+                continue
+            fy = n.y + (n.h / 2 if n.kind == 'web' else 23)
+            k = 2 if n.kind == 'web' else (1 if d.get('outside') else 0)  # separate lanes per kind
+            if d['owner'] == 'copilot' and agents:
+                # go around the agent column: under it (or over it) on a lane, then across
+                cx = o.x + o.w - 34 + 9 * k
+                bx = n.x - 48 + 9 * k
+                if fy >= mid(o):
+                    lane = agent_bot + 18 + 9 * k
+                    pts = [(cx, o.y + o.h), (cx, lane), (bx, lane), (bx, fy), (n.x, fy)]
+                else:
+                    lane = agent_top - 18 - 9 * k
+                    pts = [(cx, o.y), (cx, lane), (bx, lane), (bx, fy), (n.x, fy)]
+                col = main
+            else:
+                pts = self.ortho(o.x + o.w, mid(o), n.x, fy, bx=n.x - 30 + 7 * k)
+                col = n.color if d['owner'] != 'copilot' else main
+            if n.kind == 'web':
+                hot = d['running'] or now - d['lastAt'] < FLASH_MS
+                self.draw_edge(cr, pts, min(o.a, n.a), 'flow' if hot else 'idle', WEB, t, idle_col=WEB)
+                continue
+            running = any(c['status'] == 'running' for c in d['cmds'])
+            hot = running or now - d['lastAt'] < FLASH_MS
+            if d.get('outside'):
+                self.draw_edge(cr, pts, min(o.a, n.a), 'flow' if hot else 'idle', OUT, t, idle_col=OUT)
+            else:
+                self.draw_edge(cr, pts, min(o.a, n.a), 'flow' if hot else 'idle', col, t)
+
+    # -- cards -----------------------------------------------------------------------------
+    def card_frame(self, cr, x, y, w, h, border, glow=None, glow_strength=0.0, thick=False):
+        for i in range(6):  # soft drop shadow
+            rrect(cr, x - i, y - i + 5, w + 2 * i, h + 2 * i, 10 + i)
+            src(cr, '#000000', 0.06)
+            cr.fill()
+        if glow and glow_strength > 0:
+            for i in range(1, 6):
+                rrect(cr, x - i * 1.6, y - i * 1.6, w + i * 3.2, h + i * 3.2, 10 + i * 1.6)
+                src(cr, glow, 0.10 * glow_strength * (6 - i) / 5)
+                cr.set_line_width(2.2)
+                cr.stroke()
+        rrect(cr, x, y, w, h, 10)
+        src(cr, CARD)
+        cr.fill_preserve()
+        src(cr, border)
+        cr.set_line_width(2 if thick else 1.2)
+        cr.stroke()
+
+    def draw_card(self, cr, n, s, now, t):
+        x, y, w, h = n.x, n.y, n.w, n.h
+        S = s['session']
+        main = s.get('mainColor', '#ff9f43')
+        pulse = 0.5 + 0.5 * math.sin(t * 5)
+        if n.kind == 'you':
+            waiting = S.get('mode') == 'wait' and S.get('mainWaiting')
+            title, sub = 'You', (S.get('lastPrompt') or 'no prompt yet').replace('\n', ' ')
+            if waiting:
+                status, scol, dot, border, glow = 'Needs your answer', AMBER, AMBER, AMBER, AMBER
+            elif S.get('mode') in ('idle', 'quiet', 'ended'):
+                status, scol, dot, border, glow = 'Your turn', GREEN, GREEN, CARD_EDGE, None
+            else:
+                ago = fmt_dur(now - S['lastPromptAt']) + ' ago' if S.get('lastPromptAt') else ''
+                status, scol, dot, border, glow = f'Prompt sent {ago}', TEXT, BLUE, CARD_EDGE, None
+            gs = pulse if glow else 0
+            self.card_frame(cr, x, y, w, h, border, glow, gs, thick=bool(glow))
+            self.hits.append((x, y, w, h, 'you', S))
+        elif n.kind == 'copilot':
+            mode = S.get('mode')
+            title = S.get('toolName') or 'Copilot'
+            sub = ' · '.join(p for p in [S.get('model'), ('v' + S['version']) if S.get('version') else None] if p)
+            status = S.get('text') or ''
+            if mode == 'wait':
+                scol, dot, border, glow, gs = AMBER, AMBER, AMBER, AMBER, pulse
+            elif mode == 'run':
+                scol, dot, border, glow, gs = TEXT, main, main, main, 0.6 + 0.4 * pulse
+                if status == 'Thinking' and S.get('turnAt'):
+                    status = f'Thinking · {fmt_dur(now - S["turnAt"])}'
+            elif mode == 'agents':  # main turn over, background subagents still working
+                scol, dot, border, glow, gs = TEXT, main, main, None, 0
+            elif mode == 'idle':
+                scol, dot, border, glow, gs = GREEN, GREEN, mix(main, CARD_EDGE, 0.55), None, 0
+            else:
+                scol, dot, border, glow, gs = SUB, FAINT, CARD_EDGE, None, 0
+            self.card_frame(cr, x, y, w, h, border, glow, gs, thick=mode in ('run', 'wait'))
+            self.hits.append((x, y, w, h, 'copilot', S))
+        else:
+            a = n.data
+            title = a.get('title') or a['name']
+            sub = ' · '.join(p for p in [a['name'] if a.get('title') and a['title'] != a['name'] else None, a.get('desc')] if p)
+            tools = f'{a["tools"]} tool' + ('' if a['tools'] == 1 else 's')
+            if a.get('waiting'):
+                status, scol, dot, border, glow, gs = f'Needs approval · {a["waiting"]}', AMBER, AMBER, AMBER, AMBER, pulse
+            elif a['status'] == 'running':
+                status, scol, dot, border, glow, gs = f'Running · {tools} · {fmt_dur(now - a["startedAt"])}', TEXT, a['color'], a['color'], a['color'], 0.55 + 0.45 * pulse
+            elif a['status'] == 'done':
+                dur = fmt_dur(a['durationMs'] if a.get('durationMs') is not None else (a['endedAt'] or now) - a['startedAt'])
+                status, scol, dot, border, glow, gs = f'✓ Done · {tools} · {dur}', GREEN, GREEN, mix(a['color'], CARD_EDGE, 0.6), None, 0
+            else:
+                status, scol, dot, border, glow, gs = f'✗ {"Aborted" if a.get("note") == "aborted" else "Failed"} · {tools}', RED, RED, mix(RED, CARD_EDGE, 0.4), None, 0
+            self.card_frame(cr, x, y, w, h, border, glow, gs, thick=a['status'] == 'running' or bool(a.get('waiting')))
+            # colour tab on the left edge: the agent's identity colour
+            rrect(cr, x + 1, y + 14, 3, h - 28, 1.5)
+            src(cr, a['color'], 1 if a['status'] == 'running' else 0.45)
+            cr.fill()
+            self.hits.append((x, y, w, h, 'agent', a))
+        tcol = n.color if n.kind == 'agent' and n.data['status'] == 'running' else TEXT
+        if h < 70:  # compact card: title + status only
+            text(cr, title, x + 14, y + 8, 14, True, tcol, maxw=w - 28)
+            text(cr, status, x + 14, y + 32, 12, True, scol, maxw=w - 40)
+        else:
+            text(cr, title, x + 14, y + 11, 16, True, tcol, maxw=w - 28)
+            text(cr, sub, x + 14, y + 35, 13, color=SUB, maxw=w - 28)
+            text(cr, status, x + 14, y + 58, 12.5, True, scol, maxw=w - 40)
+        # status dot (+ pulsing ring while active)
+        dx, dy = x + w - 16, y + h - 16
+        if border not in (CARD_EDGE,) and glow:
+            cr.arc(dx, dy, 5 + 5 * pulse, 0, 2 * math.pi)
+            src(cr, dot, 0.35 * (1 - pulse))
+            cr.fill()
+        cr.arc(dx, dy, 5, 0, 2 * math.pi)
+        src(cr, dot)
+        cr.fill()
+
+    def draw_folder(self, cr, n, now, t):
+        x, y, w, h = n.x, n.y, n.w, n.h
+        d = n.data
+        hot = now - d['lastAt'] < FLASH_MS
+        running = any(c['status'] == 'running' for c in d['cmds'])
+        outside = d.get('outside')
+        if outside:  # always red, slow pulse: this is outside the session's repo
+            pulse = 0.5 + 0.5 * math.sin(t * 2.5)
+            self.card_frame(cr, x, y, w, h, OUT, OUT, 0.35 + 0.65 * (1 if hot or running else pulse * 0.6), thick=True)
+        else:
+            border = n.color if (hot or running) else CARD_EDGE
+            self.card_frame(cr, x, y, w, h, border, n.color if hot else None, max(0, 1 - (now - d['lastAt']) / FLASH_MS), thick=hot or running)
+        self.hits.append((x, y, w, 46, 'dir', d))
+        # folder glyph
+        rrect(cr, x + 12, y + 15, 16, 12, 2.5)
+        src(cr, n.color, 0.9)
+        cr.fill()
+        rrect(cr, x + 12, y + 12, 7, 5, 1.5)
+        cr.fill()
+        name = d['rel'] if d['rel'] != '.' else os.path.basename(d['path'].rstrip('/')) + '/'
+        if name.startswith('/') or outside:
+            name = tilde(d['path'])
+        right = 70
+        if outside:  # red tab sitting on the top border
+            tag = '⚠ OUTSIDE REPO'
+            tw, th = text_size(cr, tag, 10, True)
+            rrect(cr, x + w - tw - 26, y - th / 2 - 3, tw + 14, th + 6, 5)
+            src(cr, OUT)
+            cr.fill()
+            text(cr, tag, x + w - tw - 19, y - th / 2, 10, True, '#ffffff')
+        text(cr, name, x + 36, y + 13, 13.5, True, mix(OUT, TEXT, 0.35) if outside else TEXT, maxw=w - 36 - right, ellipsize='middle')
+        # heat pills
+        maxh = max(1, max((dd['heat'] for dd in (self.snap or {}).get('dirs', [])), default=1))
+        bars = max(1, round(d['heat'] / maxh * 6))
+        for i in range(6):
+            rrect(cr, x + w - 62 + i * 8, y + 16, 5, 11, 2)
+            src(cr, mix(mix(n.color, CARD, 0.6), n.color, i / 5) if i < bars else TRACK, 1)
+            cr.fill()
+        cmds = d['cmds']
+        shown = cmds[-3:]
+        for i, c in enumerate(shown):
+            cy = y + 42 + i * 28
+            self.draw_chip(cr, c, x + 10, cy, w - 20, 24, now, t)
+        if len(cmds) > 3:
+            text(cr, f'+{len(cmds) - 3} more', x + 14, y + 42 + 3 * 28, 11, color=FAINT)
+
+    def draw_web(self, cr, n, now, t):
+        x, y, w, h = n.x, n.y, n.w, n.h
+        d = n.data
+        pending = d.get('pending')
+        hot = (d['running'] and not pending) or now - d['lastAt'] < FLASH_MS
+        cx, cy, r = x + 24, y + h / 2, 21
+        if pending:  # not contacted yet: amber ring while it waits for your approval
+            pa = 0.5 + 0.5 * math.sin(t * 5)
+            cr.arc(cx, cy, r + 5, 0, 2 * math.pi)
+            src(cr, AMBER, 0.35 + 0.4 * pa)
+            cr.set_line_width(2.5)
+            cr.stroke()
+        pulse = 0.5 + 0.5 * math.sin(t * 4)
+        for i in range(1, 6 if hot else 3):  # halo
+            cr.arc(cx, cy, r + i * 2.2, 0, 2 * math.pi)
+            src(cr, WEB, (0.12 if hot else 0.05) * (6 - i) / 5 * (0.6 + 0.4 * pulse if hot else 1))
+            cr.set_line_width(2.2)
+            cr.stroke()
+        g = cairo.RadialGradient(cx - 6, cy - 7, 2, cx, cy, r)
+        g.add_color_stop_rgba(0, *rgb(mix(WEB, '#ffffff', 0.15)), 0.55)
+        g.add_color_stop_rgba(1, *rgb(mix(WEB, CARD, 0.75)), 1)
+        cr.arc(cx, cy, r, 0, 2 * math.pi)
+        cr.set_source(g)
+        cr.fill()
+        draw_globe(cr, cx, cy, r, WEB, t * 0.8 if hot else 0, lw=1.6)
+        self.hits.append((x, y, min(w, 60 + text_size(cr, d['host'], 14, True)[0]), h, 'web', d))
+        text(cr, d['host'], x + 56, y + 7, 14, True, mix(WEB, TEXT, 0.3), maxw=w - 60)
+        sub = f'{d["calls"]}× {d["via"]}'
+        if pending:
+            text(cr, 'awaiting your approval · ' + sub, x + 56, y + 28, 11.5, True, AMBER, maxw=w - 60)
+        else:
+            if d['running']:
+                sub = 'contacting… · ' + sub
+            text(cr, sub, x + 56, y + 28, 11.5, d['running'], WEB if d['running'] else SUB, maxw=w - 60)
+
+    def draw_cloud_node(self, cr, n, now, t):
+        x, y, w, h = n.x, n.y, n.w, n.h
+        d = n.data
+        hel_in = sum(h_['inflight'] for h_ in d['helpers'])
+        busy = bool(d['inflight']) or hel_in > 0
+        pulse = 0.5 + 0.5 * math.sin(t * 5)
+        self.card_frame(cr, x, y, w, h, WEB if busy else mix(WEB, CARD_EDGE, 0.55), WEB if busy else None, pulse, thick=busy)
+        # cloud icon with a soft glow while a request is out
+        ix, iy, iw, ih = x + 12, y + h / 2 - 15, 44, 30
+        if busy:
+            for i in range(1, 5):
+                cr.save(); cloud_path(cr, ix - i * 2, iy - i * 2, iw + i * 4, ih + i * 4)
+                src(cr, WEB, 0.05 * (5 - i) * (0.5 + 0.5 * pulse)); cr.fill(); cr.restore()
+        draw_cloud(cr, ix, iy, iw, ih, WEB, mix(WEB, CARD, 0.72), lw=1.8)
+        tx, mw = x + 66, w - 76
+        name = (d.get('provider') or 'GitHub Copilot') + ' API'
+        text(cr, name, tx, y + 8, 13.5, True, mix(WEB, TEXT, 0.25), maxw=mw)
+        reqs = f'{d["calls"]:,} request' + ('' if d['calls'] == 1 else 's')
+        text(cr, f'{d.get("model") or "model"} · {reqs}', tx, y + 27, 11.5, False, SUB, maxw=mw)
+        if d['inflight']:
+            since = min(i['since'] for i in d['inflight'])
+            line, col, bold = f'waiting for the model… {fmt_dur(now - since)}', WEB, True
+        elif hel_in:
+            line, col, bold = 'helper model call…', WEB, True
+        elif d.get('lastDurationMs') is not None:
+            ft = f' · 1st token {fmt_dur(d["lastTtftMs"])}' if d.get('lastTtftMs') is not None else ''
+            line, col, bold = f'last reply {fmt_dur(d["lastDurationMs"])}{ft}', FAINT, False
+        else:
+            line, col, bold = f'last reply {fmt_dur(now - d["lastAt"])} ago' if d.get('lastAt') else 'internet', FAINT, False
+        text(cr, line, tx, y + 44, 11, bold, col, maxw=mw)
+        # one pip per agent with a request out, in that agent's colour
+        px_ = x + w - 16
+        for i_ in d['inflight'][:12]:  # on the bottom border
+            cr.arc(px_, y + h, 4.2, 0, 2 * math.pi)
+            src(cr, CARD)
+            cr.fill()
+            cr.arc(px_, y + h, 3.4, 0, 2 * math.pi)
+            src(cr, self.agent_color(i_.get('agent')), 0.6 + 0.4 * pulse)
+            cr.fill()
+            px_ -= 11
+        self.hits.append((x, y, w, h, 'cloud', d))
+
+    def draw_call_links(self, cr, now, t):
+        """The 'splitting out' forks from a card to its tool capsules."""
+        groups = {}
+        for n in self.nodes.values():
+            if n.kind == 'call' and n.x is not None and n.a > 0.02:
+                groups.setdefault(n.data['owner'], []).append(n)
+        for key, caps in groups.items():
+            o = self.nodes.get(key)
+            if not o or o.x is None:
+                continue
+            for n in caps:
+                cy = n.y + n.h / 2
+                if key == 'copilot':
+                    sx = o.x + 14
+                    pts = [(sx, o.y + o.h), (sx, cy), (n.x, cy)]
+                else:
+                    sx = o.x + o.w + 11
+                    pts = [(o.x + o.w, o.y + o.h / 2), (sx, o.y + o.h / 2), (sx, cy), (n.x, cy)]
+                cr.save()
+                cr.set_line_cap(cairo.LINE_CAP_ROUND)
+                self.poly(cr, pts, R=7)
+                if n.data['status'] == 'running':
+                    src(cr, n.color, 0.25 * n.a)
+                    cr.set_line_width(5)
+                    cr.stroke_preserve()
+                    cr.set_dash([5, 5], -(t * 20) % 10)
+                    src(cr, n.color, n.a)
+                    cr.set_line_width(2)
+                else:
+                    src(cr, mix(n.color, TRACK, 0.5), 0.8 * n.a)
+                    cr.set_line_width(1.5)
+                cr.stroke()
+                cr.restore()
+            more = getattr(self, 'call_more', {}).get(key, 0)
+            if more:
+                last = max(caps, key=lambda n: n.y)
+                text(cr, f'+{more} more running', last.x + 4, last.y + last.h + 3, 10.5, True, FAINT)
+
+    def draw_call(self, cr, n, now, t):
+        x, y, w, h = n.x, n.y, max(24, n.w), n.h
+        c = n.data
+        col = AMBER if c.get('pending') else n.color
+        running = c['status'] == 'running'
+        rrect(cr, x, y, w, h, h / 2)
+        src(cr, mix(col, CARD, 0.86))
+        cr.fill_preserve()
+        if running:  # shimmer travelling along the border
+            g = cairo.LinearGradient(x, 0, x + w, 0)
+            ph = (t * 0.9) % 1
+            r_, g_, b_ = rgb(col)
+            for off, al in ((0, 0.5), (max(0, ph - 0.15), 0.5), (ph, 1), (min(1, ph + 0.15), 0.5), (1, 0.5)):
+                g.add_color_stop_rgba(off, r_, g_, b_, al)
+            cr.set_source(g)
+            cr.set_line_width(1.6)
+        else:
+            src(cr, mix(col, CARD_EDGE, 0.6))
+            cr.set_line_width(1)
+        cr.stroke()
+        ix, iy = x + 11, y + h / 2
+        if running:
+            pulse = 0.5 + 0.5 * math.sin(t * 6)
+            cr.arc(ix, iy, 3.5 + 1.5 * pulse, 0, 2 * math.pi)
+            src(cr, col)
+            cr.fill()
+        else:
+            ok = c['status'] == 'ok'
+            text(cr, '✓' if ok else '✗', ix, iy - 7.5, 11, True, GREEN if ok else RED, align='center')
+        if w > 50:
+            nw, _ = text(cr, c['name'], x + 21, y + 4, 11, True, col, maxw=w * 0.5)
+            if c.get('target') and w - nw - 34 > 20:
+                text(cr, c['target'], x + 21 + nw + 6, y + 4.5, 10.5, False, TEXT if running else SUB, maxw=w - nw - 34, mono=True)
+        self.hits.append((x, y, w, h, 'call', c))
+
+    def draw_chip(self, cr, c, x, y, w, h, now, t):
+        col = self.agent_color(c.get('agent'))
+        rrect(cr, x, y, w, h, 6)
+        src(cr, CHIP)
+        cr.fill()
+        ix, iy = x + 12, y + h / 2
+        if c['status'] == 'running' and c.get('pending'):
+            cr.arc(ix, iy, 7, 0, 2 * math.pi)
+            src(cr, AMBER, 0.25)
+            cr.fill()
+            text(cr, '?', ix, iy - 8, 12, True, AMBER, align='center')
+            suffix, scol = 'awaiting approval', AMBER
+        elif c['status'] == 'running':
+            a0 = t * 6
+            cr.arc(ix, iy, 6, a0, a0 + 4.4)
+            src(cr, col)
+            cr.set_line_width(2.2)
+            cr.stroke()
+            suffix, scol = fmt_dur(now - c['startedAt']), SUB
+        elif c['status'] == 'ok':
+            cr.arc(ix, iy, 7, 0, 2 * math.pi)
+            src(cr, GREEN, 0.2)
+            cr.fill()
+            text(cr, '✓', ix, iy - 8, 12, True, GREEN, align='center')
+            suffix, scol = 'ok', FAINT
+        else:
+            cr.arc(ix, iy, 7, 0, 2 * math.pi)
+            src(cr, RED, 0.2)
+            cr.fill()
+            text(cr, '✗', ix, iy - 8, 12, True, RED, align='center')
+            suffix, scol = (f'exit {c["exitCode"]}' if c.get('exitCode') is not None else 'failed'), RED
+        sw, _ = text(cr, suffix, x + w - 8, y + 5, 11, True, scol, align='right')
+        cmd = ('~ ' if c.get('guessed') else '') + c['command'].split('\n')[0]
+        text(cr, cmd, x + 26, y + 5, 11.5, False, TEXT if c['status'] == 'running' else SUB, maxw=w - 26 - sw - 16, mono=True)
+        self.hits.append((x, y, w, h, 'cmd', c))
+
+    def agent_color(self, agent_id):
+        if agent_id:
+            n = self.nodes.get('agent:' + agent_id)
+            if n:
+                return n.color
+            for a in (self.snap or {}).get('agents', []):
+                if a['id'] == agent_id:
+                    return a['color']
+        return (self.snap or {}).get('mainColor', '#ff9f43')
+
+    # -- activity strip: stacked smooth areas per agent colour --------------------------------
+    def draw_activity(self, cr, s, now, t):
+        x, y, w, h = self.strip
+        rrect(cr, x, y, w, h, 14)
+        src(cr, PANEL)
+        cr.fill_preserve()
+        src(cr, PANEL_EDGE)
+        cr.set_line_width(1)
+        cr.stroke()
+        N, bms = 60, 5000
+        series, order = {}, []
+        for at, color in s['hist']:
+            age = now - at
+            if 0 <= age < N * bms:
+                if color not in series:
+                    series[color] = [0] * N
+                    order.append(color)
+                series[color][N - 1 - int(age // bms)] += 1
+        totals = [sum(series[c][i] for c in order) for i in range(N)]
+        peak = max(totals) if totals else 0
+        last_min = sum(1 for at, _ in s['hist'] if now - at < 60000)
+        w1, _ = text(cr, 'Activity', x + 22, y + 12, 15, True)
+        text(cr, 'tool calls · last 5 min', x + 22 + w1 + 10, y + 14, 12.5, color=SUB)
+        text(cr, f'{last_min}/min   peak {peak}/5s', x + w - 22, y + 14, 12.5, True, '#4fd6e8', align='right')
+        cx, cy, cw, ch = x + 22, y + 42, w - 44, h - 42 - 24
+        # grid
+        for i in range(4):
+            gy = cy + ch * i / 3
+            cr.move_to(cx, gy)
+            cr.line_to(cx + cw, gy)
+        src(cr, PANEL_EDGE)
+        cr.set_line_width(1)
+        cr.stroke()
+        if not peak:
+            text(cr, 'no tool calls in the last 5 minutes', cx + cw / 2, cy + ch / 2 - 8, 12.5, color=FAINT, align='center')
+        else:
+            scale = ch / peak
+            base = [0] * N
+            xs = [cx + cw * i / (N - 1) for i in range(N)]
+            for color in order:
+                top = [base[i] + series[color][i] for i in range(N)]
+                pts_top = [(xs[i], cy + ch - top[i] * scale) for i in range(N)]
+                pts_base = [(xs[i], cy + ch - base[i] * scale) for i in reversed(range(N))]
+                smooth(cr, pts_top)
+                smooth(cr, pts_base, move=False)
+                cr.close_path()
+                g = cairo.LinearGradient(0, cy, 0, cy + ch)
+                r_, g_, b_ = rgb(color)
+                g.add_color_stop_rgba(0, r_, g_, b_, 0.85)
+                g.add_color_stop_rgba(1, r_, g_, b_, 0.18)
+                cr.set_source(g)
+                cr.fill()
+                smooth(cr, pts_top)
+                src(cr, mix(color, '#ffffff', 0.25))
+                cr.set_line_width(1.6)
+                cr.stroke()
+                base = top
+        # "now" marker
+        if self._is_live():
+            pulse = 0.5 + 0.5 * math.sin(t * 4)
+            cr.arc(cx + cw, cy + ch, 3 + 3 * pulse, 0, 2 * math.pi)
+            src(cr, GREEN, 0.5 * (1 - pulse))
+            cr.fill()
+            cr.arc(cx + cw, cy + ch, 3, 0, 2 * math.pi)
+            src(cr, GREEN)
+            cr.fill()
+        for lbl, fx in (('-5m', 0), ('-2.5m', 0.5), ('now', 1)):
+            text(cr, lbl, cx + cw * fx, cy + ch + 6, 11, color=FAINT, align='left' if fx == 0 else 'right' if fx == 1 else 'center')
+
+    # -- side panel: session counters + tool bars --------------------------------------------
+    def draw_side(self, cr, s, now):
+        x, y, w, h = self.side
+        rrect(cr, x, y, w, h, 14)
+        src(cr, PANEL)
+        cr.fill_preserve()
+        src(cr, PANEL_EDGE)
+        cr.set_line_width(1)
+        cr.stroke()
+        S, st = s['session'], s.get('stats') or {}
+        running = sum(1 for a in s['agents'] if a['status'] == 'running')
+        ix, iw = x + 20, w - 40
+        text(cr, 'Session', ix, y + 16, 15, True)
+        rows = [
+            ('Elapsed', fmt_dur(now - S['startedAt']) if S.get('startedAt') else '–', '#4fd6e8'),
+            ('Turns', str(st.get('turns', 0)), TEXT),
+            ('Tool calls', fmt_num(st.get('tools', 0)), '#e056fd'),
+            ('Agents', f'{st.get("agents", 0)} · {running} live', GREEN if running else SUB),
+            ('Commands', None, None),
+            ('Files changed', str(st.get('files', 0)), '#ff9f43'),
+            ('Output tokens', fmt_num(st.get('outTokens', 0)), PURPLE),
+            ('Model requests', fmt_num((s.get('cloud') or {}).get('calls', 0)), WEB),
+            ('Web calls', str(st.get('web', 0)), WEB),
+        ]
+        ry = y + 48
+        for label, val, col in rows:
+            lw, _ = text(cr, label, ix, ry, 13, color=SUB)
+            if val is None:  # commands: green ok count, red fail count
+                fw, _ = text(cr, f'✗ {st.get("cmdFail", 0)}', ix + iw, ry, 13, True, RED if st.get('cmdFail') else FAINT, align='right')
+                ow, _ = text(cr, f'✓ {st.get("cmdOk", 0)}', ix + iw - fw - 12, ry, 13, True, GREEN, align='right')
+                vw = fw + 12 + ow
+            else:
+                vw, _ = text(cr, val, ix + iw, ry, 13, True, col, align='right')
+            cr.save()
+            cr.set_dash([1.5, 4], 0)
+            cr.move_to(ix + lw + 8, ry + 11)
+            cr.line_to(ix + iw - vw - 8, ry + 11)
+            src(cr, FAINT)
+            cr.set_line_width(1.2)
+            cr.stroke()
+            cr.restore()
+            ry += 26
+        ry += 14
+        if ry + 66 > y + h:
+            return
+        tools = s.get('tools') or []
+        total = sum(n for _, n in tools)
+        text(cr, 'Tools', ix, ry, 15, True)
+        text(cr, f'{fmt_num(total)} calls', ix + iw, ry + 2, 12.5, color=SUB, align='right')
+        ry += 32
+        max_rows = max(0, int((y + h - 20 - ry) // 34))
+        for i, (name, cnt) in enumerate(tools[:max_rows]):
+            col = TOOL_COLORS.get(name, FALLBACK[i % len(FALLBACK)])
+            pct = cnt / total if total else 0
+            text(cr, name, ix, ry, 12.5, True, col)
+            text(cr, f'{pct * 100:.1f}%', ix + iw, ry, 12.5, True, TEXT, align='right')
+            rrect(cr, ix, ry + 19, iw, 7, 3.5)
+            src(cr, TRACK, 0.6)
+            cr.fill()
+            bw = max(7, iw * pct)
+            g = cairo.LinearGradient(ix, 0, ix + bw, 0)
+            r_, g_, b_ = rgb(col)
+            g.add_color_stop_rgba(0, r_, g_, b_, 0.35)
+            g.add_color_stop_rgba(1, r_, g_, b_, 1)
+            rrect(cr, ix, ry + 19, bw, 7, 3.5)
+            cr.set_source(g)
+            cr.fill()
+            ry += 34
+
+    # -- request feed: every model request and tool call, newest first ------------------------
+    def draw_requests(self, cr, s, now, t):
+        x, y, w, h = self.reqs
+        rrect(cr, x, y, w, h, 14)
+        src(cr, PANEL)
+        cr.fill_preserve()
+        src(cr, PANEL_EDGE)
+        cr.set_line_width(1)
+        cr.stroke()
+        rows = s.get('requests') or []
+        ix, iw = x + 16, w - 32
+        tw, _ = text(cr, 'Requests', ix + 4, y + 14, 15, True)
+        start = next((i for i, r in enumerate(rows) if r['id'] == self.req_anchor), 0)
+        if start:
+            lw, _ = text(cr, f'▲ back to live ({start} newer)', x + w - 20, y + 16, 12, True, WEB, align='right')
+            self.hits.append((x + w - 28 - lw, y + 10, lw + 16, 26, 'req_live', {}))
+        else:
+            self.req_anchor = None
+            text(cr, 'newest first · click for detail', x + w - 20, y + 16, 11.5, color=FAINT, align='right')
+        if not rows:
+            text(cr, 'nothing sent yet', x + w / 2, y + h / 2 - 8, 12.5, color=FAINT, align='center')
+            return
+        moving = s['session'].get('mode') not in ('quiet', 'ended')
+        top, bottom = y + 44, y + h - 10
+        cr.save()
+        cr.rectangle(x, top, w, bottom - top)
+        cr.clip()
+        yy = top
+        for r in rows[start:]:
+            if yy >= bottom:
+                break
+            rh = self.draw_request(cr, r, ix, yy, iw, now, t, moving)
+            vis = min(rh, bottom - yy)
+            self.hits.append((ix, yy, iw, vis, 'req', r))
+            yy += rh + 2
+        cr.restore()
+
+    def draw_request(self, cr, r, x, y, w, now, t, moving):
+        """Draw one row; returns its height."""
+        st, model = r['status'], r['kind'] == 'model'
+        tx, tw = x + 28, w - 36
+        extra = []  # (layout, height, colour) lines shown when expanded
+        if self.req_open == r['id']:
+            def add(s_, color, mono=False, lines=8):
+                lay = PangoCairo.create_layout(cr)
+                lay.set_font_description(font(11.5, False, mono))
+                lay.set_text(str(s_), -1)
+                lay.set_width(int(tw * Pango.SCALE))
+                lay.set_wrap(Pango.WrapMode.WORD_CHAR)
+                lay.set_height(lines * 15 * Pango.SCALE)  # whole text; a negative count would be per paragraph
+                lay.set_ellipsize(Pango.EllipsizeMode.END)
+                extra.append((lay, lay.get_pixel_size()[1], color))
+            if model:
+                if r.get('model'):
+                    add(r['model'], SUB)
+                if r.get('inTok') is not None:
+                    add(f'tokens: {fmt_num(r["inTok"])} in ({fmt_num(r["cacheTok"])} from cache) · {fmt_num(r["outTok"])} out', SUB)
+                elif r.get('outTok') is not None:
+                    add(f'tokens: {fmt_num(r["outTok"])} out', SUB)
+                if r.get('guessed'):
+                    add('send time estimated: confirmed when the reply arrives', FAINT)
+            else:
+                if r.get('detail'):
+                    add(r['detail'], TEXT, True)
+                if r.get('hosts'):
+                    add(('internet: ' if st in ('ok', 'fail') else 'not sent: ' if st == 'denied' else 'requested: ') + ', '.join(r['hosts']), WEB)
+                if r.get('error'):
+                    add(r['error'], RED, True, 5)
+            label = {'running': 'in progress', 'ok': 'done', 'fail': 'failed', 'denied': 'denied, never ran',
+                     'waiting': 'waiting for you', 'stopped': 'stopped'}[st]
+            add(label + (f' · exit {r["exitCode"]}' if r.get('exitCode') is not None else ''), FAINT)
+        rh = 42 + (sum(eh + 5 for _, eh, _ in extra) + 5 if extra else 0)
+        hover = self.mouse and x <= self.mouse[0] <= x + w and y <= self.mouse[1] <= y + rh
+        if extra or hover:
+            rrect(cr, x, y, w, rh, 8)
+            src(cr, CHIP)
+            cr.fill()
+        # status mark
+        mx, my = x + 13, y + 13
+        if st == 'running':
+            a0 = t * 5 if moving else 0
+            cr.new_sub_path()
+            cr.arc(mx, my, 5, a0, a0 + 1.5 * math.pi)
+            src(cr, WEB if model else r['color'])
+            cr.set_line_width(1.8)
+            cr.stroke()
+        else:
+            mark, col = {'ok': ('✓', GREEN), 'fail': ('✗', RED), 'denied': ('⊘', RED),
+                         'waiting': ('●', AMBER), 'stopped': ('■', FAINT)}[st]
+            text(cr, mark, mx, y + 4, 12.5, True, col, align='center')
+        # line 1: time, who, what, how long
+        if st == 'waiting':
+            dur = 'waiting for you'
+        elif r['endedAt']:
+            dur = fmt_secs(r['endedAt'] - r['at'])
+        else:
+            dur = ('~' if r.get('guessed') else '') + fmt_secs(now - r['at']) if moving else ''
+        dw, _ = text(cr, dur, x + w - 8, y + 5, 11.5, False, AMBER if st == 'waiting' else TEXT if st == 'running' else SUB, align='right')
+        cx = tx
+        cw, _ = text(cr, time.strftime('%H:%M:%S', time.localtime(r['at'] / 1000)), cx, y + 5, 11.5, color=FAINT)
+        cx += cw + 8
+        cw, _ = text(cr, r['who'], cx, y + 4, 12.5, True, r['color'], maxw=min(84, text_size(cr, r['who'], 12.5, True)[0] + 1))
+        cx += cw + 8
+        name = ('→ ' if model else '') + r['name']
+        text(cr, name, cx, y + 4, 12.5, True, WEB if model else TOOL_COLORS.get(r['name'].lower(), TEXT), maxw=x + w - 16 - dw - cx)
+        # line 2: what for
+        sub = ' '.join((r.get('text') or '').split())
+        if r.get('hosts'):
+            sub = r['hosts'][0] + (f' +{len(r["hosts"]) - 1}' if len(r['hosts']) > 1 else '') + ' · ' + sub
+        text(cr, sub, tx, y + 22, 11.5, color=WEB if r.get('hosts') else SUB, maxw=tw)
+        ey = y + 45
+        for lay, eh, col in extra:
+            src(cr, col)
+            cr.move_to(tx, ey)
+            PangoCairo.show_layout(cr, lay)
+            ey += eh + 5
+        return rh
+
+    # -- hover tooltip ------------------------------------------------------------------------
+    def draw_tooltip(self, cr, W, H, now):
+        if not self.mouse:
+            return
+        mx, my = self.mouse
+        hit = None
+        for hx, hy, hw, hh, kind, payload in reversed(self.hits):
+            if hx <= mx <= hx + hw and hy <= my <= hy + hh:
+                hit = (kind, payload)
+                break
+        if not hit:
+            return
+        kind, p = hit
+        if kind.startswith('req'):
+            return  # these expand in place
+        lines = []  # (text, size, bold, color, mono)
+        if kind == 'cmd':
+            lines += [(p['command'], 12, False, TEXT, True)]
+            if p.get('desc'):
+                lines.append((p['desc'], 12, False, SUB, False))
+            st = {'running': 'running', 'ok': 'succeeded', 'fail': 'failed'}[p['status']]
+            dur = fmt_dur((p['endedAt'] or now) - p['startedAt'])
+            ex = f' · exit {p["exitCode"]}' if p.get('exitCode') is not None else ''
+            lines.append((f'{st}{ex} · {dur}', 12, True, GREEN if p['status'] == 'ok' else RED if p['status'] == 'fail' else '#4fd6e8', False))
+            lines.append((('folder guessed from cd: ' if p.get('guessed') else 'in ') + tilde(p['dir']), 11, False, FAINT, False))
+            lines.append(('click to copy the command', 11, False, FAINT, False))
+        elif kind == 'agent':
+            lines += [(p['name'] + (f' · {p["title"]}' if p.get('title') else ''), 14, True, p['color'], False)]
+            if p.get('desc'):
+                lines.append((p['desc'], 12, False, TEXT, False))
+            lines.append((f'{p["tools"]} tool calls · last: {p.get("lastTool") or "–"}', 12, False, SUB, False))
+            lines.append((f'started {fmt_dur(now - p["startedAt"])} ago', 11, False, FAINT, False))
+        elif kind == 'copilot':
+            lines += [((p.get('toolName') or 'Copilot') + ' · ' + (p.get('model') or ''), 14, True, TEXT, False),
+                      (tilde(p.get('cwd') or ''), 12, False, SUB, True),
+                      (p.get('name') or '', 12, False, TEXT, False),
+                      (f'session {p.get("id", "")[:8]} · {(p.get("tool") or "copilot")} {p.get("version") or "?"}', 11, False, FAINT, False),
+                      ('click to copy the folder path', 11, False, FAINT, False)]
+        elif kind == 'cloud':
+            lines += [((p.get('provider') or 'GitHub Copilot') + ' API — over the internet', 14, True, WEB, False),
+                      (('Claude Code sends each step of the conversation straight to the Anthropic API.' if (self.snap or {}).get('session', {}).get('tool') == 'claude'
+                        else 'Copilot CLI sends each step of the conversation here; GitHub relays it to the model.'), 12, False, TEXT, False),
+                      (f'{p["calls"]:,} model replies this session · {p.get("model") or ""}' + (f' · endpoint {p["endpoint"]}' if p.get('endpoint') else ''), 12, False, SUB, False)]
+            if p.get('inTok') or p.get('outTok'):
+                lines.append((f'tokens: {fmt_num(p["inTok"])} in · {fmt_num(p["outTok"])} out · {fmt_num(p["cacheTok"])} from cache', 12, False, SUB, False))
+            if p['inflight']:
+                who = ', '.join(sorted({(next((a['name'] for a in (self.snap or {}).get('agents', []) if a['id'] == i['agent']), 'agent') if i['agent'] else ((self.snap or {}).get('session') or {}).get('toolName', 'Copilot')) for i in p['inflight']}))
+                lines.append((f'waiting on: {who}', 12, True, WEB, False))
+            if p['helpers']:
+                lines.append(('helper models: ' + ', '.join(f'{h["model"]} ×{h["calls"]}' for h in p['helpers']), 11.5, False, SUB, False))
+            lines.append(('shown only from real events: request sent (turn start) → reply logged (message id)', 11, False, FAINT, False))
+        elif kind == 'you':
+            lines += [('Your last prompt', 14, True, TEXT, False), ((p.get('lastPrompt') or '—'), 12, False, SUB, False)]
+        elif kind == 'call':
+            st_ = {'running': 'running', 'ok': 'done', 'fail': 'failed'}[p['status']]
+            lines += [(p['name'], 14, True, TOOL_COLORS.get(p['name'], TEXT), False)]
+            if p.get('target'):
+                lines.append((p['target'], 12, False, TEXT, True))
+            lines.append((f'{st_} · {fmt_dur((p.get("endedAt") or now) - p["startedAt"])}', 11, False, SUB, False))
+        elif kind == 'web':
+            lines += [(p['host'], 14, True, WEB, False),
+                      (f'{p["calls"]} call{"s" if p["calls"] != 1 else ""} · via {p["via"]}' + (' · this command always contacts a server' if p.get('guessed') else ''), 12, False, SUB, False)]
+            for u in (p.get('urls') or [])[:4]:
+                lines.append((u, 11.5, False, TEXT, True))
+            if p.get('pending'):
+                lines.append(('not contacted yet: waiting for your approval', 12, True, AMBER, False))
+            lines.append((f'last {fmt_dur(now - p["lastAt"])} ago', 11, False, FAINT, False))
+        elif kind == 'dir':
+            if p.get('outside'):
+                lines.append(('⚠ OUTSIDE THE REPO', 12, True, OUT, False))
+                lines.append((f'repo root: {tilde((self.snap or {}).get("session", {}).get("repoRoot") or "")}', 11, False, SUB, True))
+            lines += [(tilde(p['path']), 12.5, True, TEXT, True),
+                      (f'{p["heat"]} file changes / commands this session', 12, False, SUB, False),
+                      (f'last activity {fmt_dur(now - p["lastAt"])} ago', 11, False, FAINT, False)]
+        wrap = 380
+        sizes = []
+        for (s_, size, bold, col, mono) in lines:
+            layout = PangoCairo.create_layout(cr)
+            layout.set_font_description(font(size, bold, mono))
+            layout.set_text(s_, -1)
+            layout.set_width(wrap * Pango.SCALE)
+            layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+            layout.set_height(-6)
+            layout.set_ellipsize(Pango.EllipsizeMode.END)
+            sizes.append((layout, *layout.get_pixel_size(), col))
+        bw = max(w for _, w, _, _ in sizes) + 28
+        bh = sum(h for _, _, h, _ in sizes) + 6 * (len(sizes) - 1) + 24
+        tx = min(mx + 16, W - bw - 8)
+        ty = min(my + 18, H - bh - 8)
+        for i in range(5):
+            rrect(cr, tx - i, ty - i + 4, bw + 2 * i, bh + 2 * i, 10 + i)
+            src(cr, '#000000', 0.08)
+            cr.fill()
+        rrect(cr, tx, ty, bw, bh, 10)
+        src(cr, '#1a2042')
+        cr.fill_preserve()
+        src(cr, '#3a4373')
+        cr.set_line_width(1)
+        cr.stroke()
+        yy = ty + 12
+        for layout, w, h, col in sizes:
+            src(cr, col)
+            cr.move_to(tx + 14, yy)
+            PangoCairo.show_layout(cr, layout)
+            yy += h + 6
+
+
+# ---- window + data feed -------------------------------------------------------------------
+class FlowWindow(Adw.ApplicationWindow):
+    def __init__(self, app, cwd):
+        super().__init__(application=app)
+        self.cwd = cwd
+        self.conf = load_conf()
+        self.set_title('Copilot Flow')
+        self.set_default_size(self.conf.get('w', 1280), self.conf.get('h', 760))
+        self.proc = None
+        self.reader = None
+        self.restart_id = None
+
+        self.view = FlowView(self)
+        self.view.set_hexpand(True)
+        self.view.set_vexpand(True)
+        self.view.show_stats = self.conf.get('stats', True)
+        self.view.show_reqs = self.conf.get('requests', True)
+
+        header = Adw.HeaderBar()
+        self.wtitle = Adw.WindowTitle(title='Copilot Flow', subtitle=tilde(cwd))
+        header.set_title_widget(self.wtitle)
+        self.sessions_key = None
+        self.picker = Gtk.MenuButton(label='Sessions')
+        self.picker.set_tooltip_text('Choose which open Copilot / Claude Code session to show · s for the next one')
+        self.session_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.session_list.add_css_class('boxed-list')
+        self.session_list.connect('row-activated', self.on_pick)
+        for edge in ('top', 'bottom', 'start', 'end'):
+            getattr(self.session_list, f'set_margin_{edge}')(6)
+        scroller = Gtk.ScrolledWindow(child=self.session_list, hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                      propagate_natural_height=True, max_content_height=480, width_request=420)
+        self.picker.set_popover(Gtk.Popover(child=scroller))
+        header.pack_start(self.picker)
+        clear = Gtk.Button(label='Clear')
+        clear.set_tooltip_text('Clear the folder list (folders reappear when touched again) · c')
+        clear.connect('clicked', lambda b: self.send('clear'))
+        header.pack_start(clear)
+        self.pin = Gtk.ToggleButton(label='Pin on top')
+        self.pin.set_tooltip_text('Keep this window above other windows')
+        self.pin.connect('toggled', lambda b: self.set_above(b.get_active()))
+        header.pack_end(self.pin)
+        stats = Gtk.ToggleButton(label='Stats')
+        stats.set_active(self.view.show_stats)
+        stats.connect('toggled', self.on_stats)
+        header.pack_end(stats)
+        reqs = Gtk.ToggleButton(label='Requests')
+        reqs.set_tooltip_text('Live list of every model request and tool call')
+        reqs.set_active(self.view.show_reqs)
+        reqs.connect('toggled', self.on_reqs)
+        header.pack_end(reqs)
+
+        self.toasts = Adw.ToastOverlay()
+        self.toasts.set_child(self.view)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.append(header)
+        box.append(self.toasts)
+        self.set_content(box)
+
+        keys = Gtk.ShortcutController()
+        def escape(*a):
+            if self.picker.get_active():
+                self.picker.popdown()
+            else:
+                self.close()
+            return True
+        keys.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string('Escape'), Gtk.CallbackAction.new(escape)))
+        for accel in ('<Control>q', '<Control>w'):
+            keys.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string(accel),
+                                               Gtk.CallbackAction.new(lambda *a: self.close() or True)))
+        keys.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string('c'),
+                                           Gtk.CallbackAction.new(lambda *a: self.send('clear') or True)))
+        keys.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string('s'),
+                                           Gtk.CallbackAction.new(lambda *a: self.send('switch') or True)))
+        self.add_controller(keys)
+        self.connect('close-request', self.on_close)
+        self.connect('map', lambda w: GLib.timeout_add(250, self.restore_geometry))
+        self.start_feed()
+
+    def toast(self, msg):
+        self.toasts.add_toast(Adw.Toast.new(msg))
+
+    # -- session picker ----------------------------------------------------------------------
+    def update_sessions(self, snap):
+        rows = snap.get('sessions') or []
+        cur = (snap.get('session') or {}).get('id')
+        pinned = bool(snap.get('pinned'))
+        key = json.dumps([rows, cur, pinned])
+        if key == self.sessions_key:
+            return
+        self.sessions_key = key
+        self.picker.set_label(f'Sessions ({len(rows)})')
+        self.session_list.remove_all()
+
+        def add(title, subtitle, command, ticked, icon='object-select-symbolic'):
+            row = Adw.ActionRow(use_markup=False, title_lines=1, subtitle_lines=1, activatable=True, selectable=False)
+            row.set_title(title)  # only after use_markup is off: names may contain & or <
+            row.set_subtitle(subtitle)
+            mark = Gtk.Image(icon_name=icon, opacity=1 if ticked else 0)
+            row.add_prefix(mark)
+            row.command = command
+            self.session_list.append(row)
+
+        for r in rows:
+            tool = 'Claude Code' if r['tool'] == 'claude' else 'Copilot'
+            add(r.get('name') or ('New session' if r.get('fresh') else 'Untitled session'),
+                f'{tool} · {tilde(r.get("cwd") or "?")}' + (' · no prompt yet' if r.get('fresh') else ' · working' if r.get('working') else ''),
+                'select ' + r['id'], r['id'] == cur)
+        if rows:
+            add('Choose automatically', 'Follow the newest session in the folder you opened this from', 'auto', not pinned,
+                'view-refresh-symbolic')
+        else:
+            row = Adw.ActionRow(title='No open sessions', subtitle='Start copilot or claude and it appears here', selectable=False)
+            row.command = None
+            self.session_list.append(row)
+
+    def on_pick(self, box, row):
+        self.picker.popdown()
+        if row.command:
+            self.send(row.command)
+
+    def on_stats(self, b):
+        self.view.show_stats = b.get_active()
+        self.view.queue_draw()
+
+    def on_reqs(self, b):
+        self.view.show_reqs = b.get_active()
+        if b.get_active() and self.view.get_width() < REQ_MIN_W:
+            self.toast('Widen the window to see requests')
+        self.view.queue_draw()
+
+    # X11 window id, for wmctrl/xdotool (GTK 4 can't move windows or set keep-above itself)
+    def xid(self):
+        try:
+            surf = self.get_surface()
+            return surf.get_xid() if surf is not None and hasattr(surf, 'get_xid') else None
+        except Exception:
+            return None
+
+    def set_above(self, on):
+        xid = self.xid()
+        if xid and shutil.which('wmctrl'):
+            subprocess.run(['wmctrl', '-i', '-r', str(xid), '-b', ('add' if on else 'remove') + ',above'], check=False)
+        else:
+            self.toast('Pin needs wmctrl on X11')
+
+    def restore_geometry(self):
+        xid = self.xid()
+        if xid and 'x' in self.conf and shutil.which('wmctrl'):
+            subprocess.run(['wmctrl', '-i', '-r', str(xid), '-e', f'0,{self.conf["x"]},{self.conf["y"]},-1,-1'], check=False)
+        if self.conf.get('pinned'):
+            self.pin.set_active(True)
+        return False
+
+    def on_close(self, *a):
+        c = {'w': self.get_width(), 'h': self.get_height(), 'stats': self.view.show_stats, 'requests': self.view.show_reqs, 'pinned': self.pin.get_active()}
+        xid = self.xid()
+        if xid and shutil.which('xdotool'):
+            out = subprocess.run(['xdotool', 'getwindowgeometry', '--shell', str(xid)], capture_output=True, text=True).stdout
+            g = dict(line.split('=', 1) for line in out.split() if '=' in line)
+            if 'X' in g:
+                # xdotool reports the client area; subtract the frame so wmctrl puts it back in place
+                c['x'], c['y'] = int(g['X']), max(0, int(g['Y']) - 28)
+        save_conf(c)
+        self.stop_feed()
+        return False
+
+    # -- `copilot-flow --stream` subprocess -------------------------------------------------
+    def start_feed(self):
+        node = find_node()
+        if not node:
+            self.toast('node not found (nvm, /usr/bin)')
+            return
+        flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
+        try:
+            self.proc = Gio.Subprocess.new([node, FLOW, '--stream', '--cwd', self.cwd], flags)
+        except GLib.Error as e:
+            self.toast(f'could not start copilot-flow: {e.message}')
+            return
+        self.reader = Gio.DataInputStream.new(self.proc.get_stdout_pipe())
+        self.read_next()
+
+    def read_next(self):
+        if self.reader:
+            self.reader.read_line_async(GLib.PRIORITY_DEFAULT, None, self.on_line)
+
+    def on_line(self, stream, res):
+        try:
+            line, _ = stream.read_line_finish_utf8(res)
+        except GLib.Error:
+            line = None
+        if line is None:  # feed ended: restart it in a moment
+            if self.proc is not None and self.restart_id is None:
+                self.restart_id = GLib.timeout_add_seconds(2, self._restart)
+            return
+        try:
+            snap = json.loads(line)
+        except ValueError:
+            self.read_next()
+            return
+        self.view.set_snapshot(snap)
+        self.update_sessions(snap)
+        S = snap.get('session')
+        self.wtitle.set_subtitle(((S.get('toolName') or '') + ' · ' + (S.get('name') or tilde(S.get('cwd') or ''))) if S else f'waiting · {tilde(self.cwd)}')
+        self.wtitle.set_title('Claude Flow' if S and S.get('tool') == 'claude' else 'Copilot Flow')
+        self.read_next()
+
+    def _restart(self):
+        self.restart_id = None
+        self.stop_feed()
+        self.start_feed()
+        return False
+
+    def stop_feed(self):
+        if self.proc:
+            try:
+                self.proc.force_exit()
+            except Exception:
+                pass
+        self.proc = None
+        self.reader = None
+
+    def send(self, cmd):
+        if self.proc:
+            try:
+                self.proc.get_stdin_pipe().write_bytes(GLib.Bytes.new((cmd + '\n').encode()), None)
+            except GLib.Error:
+                pass
+
+    def retarget(self, cwd):
+        if cwd != self.cwd:
+            self.cwd = cwd
+            self.stop_feed()
+            self.start_feed()
+
+
+class FlowApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.win = None
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+
+    def do_command_line(self, cmdline):
+        args = cmdline.get_arguments()[1:]
+        cwd = cmdline.get_cwd() or os.getcwd()
+        if '-h' in args or '--help' in args:
+            cmdline.print_literal(__doc__ + '\n')
+            return 0
+        if self.win is not None:
+            if '--toggle' in args:
+                self.win.close()
+                return 0
+            self.win.retarget(cwd)
+            self.win.present()
+            return 0
+        self.win = FlowWindow(self, cwd)
+        self.win.connect('destroy', lambda w: setattr(self, 'win', None))
+        self.win.present()
+        return 0
+
+
+if __name__ == '__main__':
+    sys.exit(FlowApp().run(sys.argv))

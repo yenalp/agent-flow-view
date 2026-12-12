@@ -1,0 +1,101 @@
+# copilot-flow
+
+Two views of the same live data:
+- **Desktop app** (`copilot-flow-app`, GTK 4): flow diagram You → Copilot → agents → folders with
+  animated dashed connectors, activity chart, session/tool stats. `ctrl+alt+g` in kitty toggles it;
+  also in the app menu as "Copilot Flow". Hover anything for details; click a command to copy it.
+  Buttons: Sessions (pick which open session to show), Clear, Requests, Stats, Pin on top. Window size/position/pin are remembered
+  (`~/.config/copilot-flow/app.json`).
+- **Web calls** show as cyan globes (web_fetch, web_search, GitHub MCP, and commands that use a
+  network tool with a URL; hosts guessed from e.g. `git push`/`npm install` are marked "guessed").
+- **Folders outside the repo** (outside the git root, or the session folder if there is no repo)
+  are red with an "OUTSIDE REPO" tab; deeper folders inside the repo stay normal.
+- Folders and globes show only what was touched since your last prompt; **Clear** (`c`) empties them.
+- **Requests** (app only): live list of every model request and tool call, newest first, with who sent it, what for
+  and how long it took. Click a row for detail; scroll for older ones. `~` marks an estimated time. Likely secrets
+  are masked in this list (`src/redact.js`, best effort), but not in the rest of the window.
+- **Terminal pane** (`copilot-flow`): the same, drawn in text, for a kitty split (`ctrl+alt+|`).
+
+The app reads `copilot-flow --stream` (JSON snapshots), so the adapter stays the single place
+that knows Copilot's format. App deps are Arch system packages only: gtk4, libadwaita,
+python-gobject, python-cairo (plus wmctrl/xdotool for pin + position on X11).
+
+Live flow view of a GitHub Copilot CLI session, for a kitty split next to `copilot`.
+Top: the session and its subagents, with animated edges. Bottom: the folders touched this
+session, with running commands. Zero dependencies (Node built-ins only). It only reads
+`~/.copilot/session-state/<id>/events.jsonl` and never writes to or sends anything.
+
+- **Toggle:** `ctrl+alt+|` in kitty (see `~/.config/kitty/kitty.conf`), or run `copilot-flow` in any pane.
+- **Keys:** `s` cycles sessions (and pins the choice), `q` quits.
+- **Panels:** Flow (session + agents, each agent in its own colour), Activity (braille chart of tool calls over 5 min, coloured by agent), Tools (usage bars), Session (counters), Folders.
+- **Status colours:** orange = main session, each subagent its own colour while running, **amber (pulsing) = waiting for your approval or answer**,
+  green ✓ = done (fades after 5 s), red ✗ = failed or aborted (stays until your next prompt).
+- **`~$ cmd`:** the folder was guessed from a leading `cd`, because Copilot only logs the session folder.
+
+## Which session it follows
+Exact folder match, then a parent or child folder, then the most recent open session (footer shows
+"(other folder)"). It switches automatically when a newer session starts in the same folder.
+
+Only **open** sessions are offered: ones whose Copilot or Claude Code process is still running.
+When the one on screen closes, the view moves to another open session, or waits for one.
+`--all` also offers sessions closed in the last 24 hours.
+
+## When Copilot changes its log format
+`src/adapter-copilot.js` is the only file that knows Copilot's event names. An amber footer
+`⚠ … unrecognised event types` means it needs updating: run `copilot-flow --dump-unknown`,
+map or ignore the new types, then `node --test`. Note that `--dump-unknown` samples are raw log
+lines and may include prompts.
+
+## Layout
+    bin/copilot-flow          entry (symlinked into ~/.local/bin)
+    bin/copilot-flow-toggle   kitty hotkey: open/close the split via the remote-control socket
+    src/adapter-copilot.js    Copilot events -> generic events
+    src/state.js              generic events -> current state (pure)
+    src/feed.js               generic events -> request feed rows (pure)
+    src/redact.js             masks likely secrets in the feed
+    src/render.js             state -> truecolor frame (pure)
+    src/sessions.js           session discovery + incremental tail
+    src/app.js                CLI, picking, full-screen loop, --stream
+    src/snapshot.js           state -> JSON for the desktop app
+    bin/copilot-flow-app      GTK 4 desktop app (Python, Cairo drawing)
+    assets/copilot-flow.svg   app icon
+    test/                     node --test, scrubbed synthetic fixture
+
+## Uninstall
+    rm -rf ~/.local/share/copilot-flow ~/.config/copilot-flow ~/.local/share/applications/copilot-flow.desktop
+    rm ~/.local/bin/copilot-flow ~/.local/bin/copilot-flow-toggle ~/.local/bin/copilot-flow-app
+and remove the `ctrl+alt+backslash`, `ctrl+alt+shift+backslash` and `ctrl+alt+g` map lines from kitty.conf.
+
+## What counts as an internet call
+
+Only calls that actually happened are drawn:
+
+- **GitHub Copilot API cloud** (above the Copilot card): every model request goes over the internet from
+  the CLI to GitHub, which relays it to the model. The edge flows from `assistant.turn_start` (request sent)
+  until `assistant.message` (reply logged with an `msg_…` id). Pips on the cloud show which agents have a
+  request in flight. Durations and tokens come from `session.usage_record`. Helper models
+  (`model.model_call_*`) are counted in the tooltip.
+- **Globes**: a tool call's host is shown only once the call is known to have run. That means it was approved,
+  it got no approval prompt within 1.5 s, or it finished without being denied. Denied or cancelled calls never appear.
+- Hosts come from URLs in `web_fetch`, `web_search`, GitHub MCP tools and commands. Hosts are also inferred for
+  commands that always contact a server: `gh`, `git push/pull/fetch/clone` (host taken from the repo's
+  `origin` remote), `aws`, and `docker/podman pull/push/login`.
+  Package installs (`npm`, `npx`, `pip`) are not shown, because they may be served from a local cache.
+
+## Claude Code
+
+The same views also follow Claude Code sessions. Nothing extra to install, and the same keys work
+(`ctrl+alt+g` app, `ctrl+alt+|` pane). Sessions from both tools are listed together.
+The one running in this folder that was active most recently is shown, and `s` cycles through all of them.
+
+- Read-only sources: `~/.claude/sessions/<pid>.json` (running sessions), `~/.claude/projects/<folder>/<id>.jsonl`
+  and `<id>/subagents/agent-*.jsonl` (subagents). All Claude-specific parsing is in `src/adapter-claude.js`.
+- Cloud: **Anthropic API**. Requests come from `api-request` records and replies come from assistant records
+  (`requestRef`). Claude Code writes the request record only when the reply arrives, so a request is
+  shown in flight from the moment it is certain to have been sent: after your prompt, or after the last tool
+  result of a reply. The real send time replaces this when it arrives.
+- Globes: Claude Code does not log when an approval prompt is on screen. A tool call therefore counts as an
+  internet call only once its result shows it ran (approved, not denied). Remote claude.ai connectors
+  (`mcp__claude_ai_*`) count as internet calls. Local MCP servers do not.
+- Outside-repo is measured from the folder the session was started in. `cd` inside Bash moves the
+  shell, but it doesn't move the session.

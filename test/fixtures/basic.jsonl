@@ -1,0 +1,22 @@
+{"type":"session.start","data":{"sessionId":"s-1","copilotVersion":"1.0.124","selectedModel":"model-x","context":{"cwd":"/work/project"}},"id":"1","timestamp":"2026-01-01T00:00:00.000Z"}
+{"type":"user.message","data":{"content":"<prompt>"},"id":"2","timestamp":"2026-01-01T00:00:01.000Z"}
+{"type":"assistant.turn_start","data":{"turnId":"0"},"id":"3","timestamp":"2026-01-01T00:00:01.100Z"}
+{"type":"tool.execution_start","data":{"toolCallId":"call-task","toolName":"task","arguments":{"agent_type":"explore","name":"finder","description":"Find things","prompt":"<prompt>"}},"id":"4","timestamp":"2026-01-01T00:00:02.000Z"}
+{"type":"subagent.started","data":{"toolCallId":"call-task","agentName":"explore","agentDisplayName":"finder","agentDescription":"Find things"},"agentId":"agent-1","id":"5","timestamp":"2026-01-01T00:00:02.100Z"}
+{"type":"permission.requested","data":{"requestId":"perm-1","permissionRequest":{"kind":"shell","toolCallId":"call-ls","intention":"List layout"}},"agentId":"agent-1","id":"6","timestamp":"2026-01-01T00:00:03.000Z"}
+{"type":"permission.completed","data":{"requestId":"perm-1","result":{"kind":"approved"}},"agentId":"agent-1","id":"7","timestamp":"2026-01-01T00:00:05.000Z"}
+{"type":"tool.execution_start","data":{"toolCallId":"call-ls","toolName":"bash","arguments":{"command":"ls src","description":"List"}},"agentId":"agent-1","id":"8","timestamp":"2026-01-01T00:00:05.100Z"}
+{"type":"tool.execution_complete","data":{"toolCallId":"call-ls","success":true,"shellExecution":{"exitCode":0}},"id":"9","timestamp":"2026-01-01T00:00:05.500Z"}
+{"type":"tool.execution_start","data":{"toolCallId":"call-view","toolName":"view","arguments":{"path":"/work/project/src/a.js"}},"agentId":"agent-1","id":"10","timestamp":"2026-01-01T00:00:06.000Z"}
+{"type":"tool.execution_complete","data":{"toolCallId":"call-view","success":true},"id":"11","timestamp":"2026-01-01T00:00:06.100Z"}
+{"type":"subagent.completed","data":{"toolCallId":"call-task","agentName":"explore","totalToolCalls":2,"durationMs":5000},"agentId":"agent-1","id":"12","timestamp":"2026-01-01T00:00:07.100Z"}
+{"type":"tool.execution_complete","data":{"toolCallId":"call-task","success":true},"id":"13","timestamp":"2026-01-01T00:00:07.200Z"}
+{"type":"tool.execution_start","data":{"toolCallId":"call-edit","toolName":"edit","arguments":{"path":"/work/project/src/lib/b.js","old_str":"x","new_str":"y"}},"id":"14","timestamp":"2026-01-01T00:00:08.000Z"}
+{"type":"tool.execution_complete","data":{"toolCallId":"call-edit","success":true,"fileEdits":[{"path":"/work/project/src/lib/b.js","kind":"edit"}]},"id":"15","timestamp":"2026-01-01T00:00:08.200Z"}
+{"type":"tool.execution_start","data":{"toolCallId":"call-test","toolName":"bash","arguments":{"command":"cd packages/api && npm test","description":"Run tests"}},"id":"16","timestamp":"2026-01-01T00:00:09.000Z"}
+{"type":"tool.execution_complete","data":{"toolCallId":"call-test","success":true,"shellExecution":{"exitCode":1}},"id":"17","timestamp":"2026-01-01T00:00:12.000Z"}
+{"type":"tool.execution_start","data":{"toolCallId":"call-ask","toolName":"ask_user","arguments":{"message":"<question>"}},"id":"18","timestamp":"2026-01-01T00:00:13.000Z"}
+{"type":"future.shiny_event","data":{"whatever":1},"id":"19","timestamp":"2026-01-01T00:00:13.500Z"}
+this line is not json
+{"type":"tool.execution_complete","data":{"toolCallId":"call-ask","success":true},"id":"20","timestamp":"2026-01-01T00:00:20.000Z"}
+{"type":"assistant.turn_end","data":{"turnId":"0"},"id":"21","timestamp":"2026-01-01T00:00:21.000Z"}
