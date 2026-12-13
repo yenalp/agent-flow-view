@@ -52,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install GTK 4 via Homebrew
-        run: brew install gtk4 libadwaita pygobject3 node
+        run: brew install gtk4 libadwaita pygobject3 adwaita-icon-theme node
       - name: App starts, and --toggle from a second launch closes it
         run: |
           "$(brew --prefix)/bin/python3" test/app-smoke.py
