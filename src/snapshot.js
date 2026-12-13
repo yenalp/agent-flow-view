@@ -1,5 +1,5 @@
 'use strict';
-// State -> plain JSON for the GTK app (copilot-flow --stream). One snapshot per line.
+// State -> plain JSON for the GTK app (agent-flow --stream). One snapshot per line.
 const path = require('node:path');
 const { MAIN_COLOR, waitingOnAgents } = require('./state');
 
@@ -75,4 +75,34 @@ function snapshot(st, now, extra = {}) {
   };
 }
 
-module.exports = { snapshot, sessionMode };
+const SPARK_N = 30; // 10 s buckets over the last 5 minutes
+
+// One grid card's worth of a session: what it's doing now, without the full detail.
+function summary(st, now, extra = {}) {
+  const { s } = st; const S = s.session;
+  const waitOf = (id) => [...s.waits.values()].some((w) => w.agent === id);
+  const busy = [...s.agents.values()].filter((a) => a.status === 'running' || waitOf(a.id))
+    .sort((a, b) => a.startedAt - b.startedAt);
+  const cmd = [...s.cmds.values()].filter((c) => c.status === 'running').sort((a, b) => b.startedAt - a.startedAt)[0];
+  const spark = new Array(SPARK_N).fill(0);
+  for (const e of s.hist) {
+    const age = now - e.at;
+    if (age >= 0 && age < SPARK_N * 10_000) spark[SPARK_N - 1 - Math.floor(age / 10_000)]++;
+  }
+  return {
+    id: S.id, tool: S.tool, toolName: S.tool === 'claude' ? 'Claude Code' : 'Copilot', name: S.name, cwd: S.cwd,
+    model: S.model, startedAt: S.startedAt, lastAt: s.lastAt || null, lastPrompt: S.lastPrompt || null,
+    ...sessionMode(s, now),
+    mainColor: MAIN_COLOR,
+    agents: busy.slice(0, 4).map((a) => ({ name: a.title || a.name, color: a.color, waiting: waitOf(a.id) })),
+    agentsBusy: busy.length,
+    cmd: cmd ? { command: String(cmd.command).split('\n')[0], startedAt: cmd.startedAt, agent: cmd.agent || null } : null,
+    cloudBusy: s.cloud.inflight.size > 0,
+    spark,
+    tools: s.stats.tools,
+    active: st.isActive(now),
+    ...extra,
+  };
+}
+
+module.exports = { snapshot, sessionMode, summary };

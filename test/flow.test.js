@@ -5,8 +5,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createAdapter } = require('../src/adapter-copilot');
 const { createState, guessDir } = require('../src/state');
-const { render } = require('../src/render');
+const { render, renderGrid } = require('../src/render');
+const { summary } = require('../src/snapshot');
 const { choose, listAll } = require('../src/sessions');
+const { proc, psInfo, parsePs } = require('../src/proc');
 const os = require('node:os');
 
 const T0 = Date.parse('2026-01-01T00:00:00.000Z');
@@ -101,6 +103,30 @@ test('render: agent card, folder tree, running spinner and failure', () => {
   assert.match(out, /packages\//);
   assert.match(out, /✗ ~\$ cd packages\/api && npm test exit 1/);
   for (const l of out.split('\n')) assert.equal(Array.from(l).length, 64);
+});
+
+test('grid: a card per session with its status, busy agent, running command and activity', () => {
+  const { st } = run('8');
+  st.s.session.id = 'sess-1';
+  const card = summary(st, T0 + 5200, { name: 'Fix login' });
+  assert.equal(card.name, 'Fix login');
+  assert.deepEqual(card.agents.map((a) => a.name), ['Find things']);
+  assert.equal(card.cmd.command, 'ls src');
+  assert.ok(card.spark.reduce((a, b) => a + b, 0) > 0);
+
+  const idle = { ...card, id: 'sess-2', name: 'Other', mode: 'idle', text: 'Idle · your turn', agents: [], agentsBusy: 0, cmd: null };
+  const out = strip(renderGrid([card, idle], { width: 80, height: 12, now: T0 + 5200, tick: 0 }));
+  assert.match(out, /2 open sessions/);
+  assert.match(out, /1 · Copilot/);
+  assert.match(out, /2 · Copilot/);
+  assert.match(out, /■ Find things/);
+  assert.match(out, /\$ ls src/);
+  for (const l of out.split('\n')) assert.equal(Array.from(l).length, 80);
+
+  // more sessions than fit: say so rather than drawing over the footer
+  const many = strip(renderGrid(Array.from({ length: 5 }, (_, i) => ({ ...idle, id: 's' + i })), { width: 40, height: 20, now: T0, tick: 0 }));
+  assert.match(many, /\+3 more/);
+  assert.match(strip(renderGrid([], { width: 50, height: 12, now: T0, tick: 0 })), /No open Copilot or Claude Code sessions/);
 });
 
 test('render survives tiny panes and no session', () => {
@@ -260,32 +286,57 @@ test('claude adapter: prompt, model requests, tools, web confirm/deny, subagent 
   assert.equal(a.unknown.size, 0);
 });
 
-test('listAll: only sessions whose process is running; --all adds recently closed ones', (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-flow-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const put = (f, s) => { const p = path.join(home, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, s); return p; };
-  const stat = fs.readFileSync(`/proc/${process.pid}/stat`, 'utf8');
-  const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
-  const dead = 2 ** 22 + 1; // above the kernel's highest possible pid
+// Run with this platform's process lookup, then (on Linux) again with the ps one macOS uses.
+const procImpls = [['native', proc.info], ...(proc.info === psInfo ? [] : [['ps', psInfo]])];
+for (const [label, impl] of procImpls) {
+  test(`listAll (${label}): only sessions whose process is running; --all adds recently closed ones`, (t) => {
+    const saved = proc.info;
+    proc.info = impl;
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-'));
+    t.after(() => { proc.info = saved; fs.rmSync(home, { recursive: true, force: true }); });
+    const put = (f, s) => { const p = path.join(home, f); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, s); return p; };
+    const start = impl(process.pid).ticks ?? undefined; // what Claude Code records on Linux
+    const dead = 2 ** 22 + 1; // above the kernel's highest possible pid
 
-  for (const id of ['open', 'closed', 'crashed', 'reused', 'listed']) put(`co/session-state/${id}/events.jsonl`, '');
-  put(`co/session-state/open/inuse.${process.pid}.lock`, '');
-  put(`co/session-state/crashed/inuse.${dead}.lock`, '');
-  fs.utimesSync(put(`co/session-state/reused/inuse.${process.pid}.lock`, ''), 1e9, 1e9); // lock older than the process
-  put('co/open-sessions-state.json', JSON.stringify({ listed: { working: false } }));
+    for (const id of ['open', 'closed', 'crashed', 'reused', 'listed']) put(`co/session-state/${id}/events.jsonl`, '');
+    put(`co/session-state/open/inuse.${process.pid}.lock`, '');
+    put(`co/session-state/crashed/inuse.${dead}.lock`, '');
+    fs.utimesSync(put(`co/session-state/reused/inuse.${process.pid}.lock`, ''), 1e9, 1e9); // lock older than the process
+    put('co/open-sessions-state.json', JSON.stringify({ listed: { working: false } }));
 
-  fs.mkdirSync(path.join(home, 'co/session-state/fresh')); // just started: no log until the first prompt
-  put(`co/session-state/fresh/inuse.${process.pid}.lock`, '');
-  put('cl/sessions/2.json', JSON.stringify({ pid: process.pid, sessionId: 'c-fresh', cwd: '/w/x.y', procStart: start }));
-  for (const id of ['c-open', 'c-closed', 'c-crashed', 'c-reused']) put(`cl/projects/p/${id}.jsonl`, '');
-  put('cl/sessions/' + process.pid + '.json', JSON.stringify({ pid: process.pid, sessionId: 'c-open', procStart: start }));
-  put('cl/sessions/' + dead + '.json', JSON.stringify({ pid: dead, sessionId: 'c-crashed' }));
-  put('cl/sessions/1.json', JSON.stringify({ pid: process.pid, sessionId: 'c-reused', procStart: '1' }));
+    fs.mkdirSync(path.join(home, 'co/session-state/fresh')); // just started: no log until the first prompt
+    put(`co/session-state/fresh/inuse.${process.pid}.lock`, '');
+    put('cl/sessions/2.json', JSON.stringify({ pid: process.pid, sessionId: 'c-fresh', cwd: '/w/x.y', procStart: start }));
+    for (const id of ['c-open', 'c-closed', 'c-crashed', 'c-reused']) put(`cl/projects/p/${id}.jsonl`, '');
+    put('cl/sessions/' + process.pid + '.json', JSON.stringify({ pid: process.pid, sessionId: 'c-open', procStart: start, startedAt: Date.now() }));
+    put('cl/sessions/' + dead + '.json', JSON.stringify({ pid: dead, sessionId: 'c-crashed' }));
+    // the process is younger than this session: Linux catches it by ticks, macOS by startedAt
+    put('cl/sessions/1.json', JSON.stringify({ pid: process.pid, sessionId: 'c-reused', procStart: '1', startedAt: 1000 }));
 
-  const homes = { copilotHome: path.join(home, 'co'), claudeHome: path.join(home, 'cl') };
-  assert.deepEqual(listAll(homes).map((c) => c.id).sort(), ['c-fresh', 'c-open', 'fresh', 'open']);
-  assert.equal(listAll({ ...homes, all: true }).length, 11);
-  assert.match(listAll(homes).find((c) => c.id === 'c-fresh').file, /projects\/-w-x-y\/c-fresh\.jsonl$/);
+    const homes = { copilotHome: path.join(home, 'co'), claudeHome: path.join(home, 'cl') };
+    assert.deepEqual(listAll(homes).map((c) => c.id).sort(), ['c-fresh', 'c-open', 'fresh', 'open']);
+    assert.equal(listAll({ ...homes, all: true }).length, 11);
+    assert.match(listAll(homes).find((c) => c.id === 'c-fresh').file, /projects\/-w-x-y\/c-fresh\.jsonl$/);
+  });
+}
+
+test('listAll: a live pid running some other program is not an open session', (t) => {
+  const saved = proc.info;
+  proc.info = () => ({ startMs: 0, ticks: null, cmd: '/usr/bin/vim notes.txt' });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-flow-'));
+  t.after(() => { proc.info = saved; fs.rmSync(home, { recursive: true, force: true }); });
+  fs.mkdirSync(path.join(home, 'co/session-state/s'), { recursive: true });
+  fs.writeFileSync(path.join(home, 'co/session-state/s/inuse.123.lock'), '');
+  assert.deepEqual(listAll({ copilotHome: path.join(home, 'co'), claudeHome: path.join(home, 'cl') }), []);
+});
+
+test('parsePs: macOS lstart format, padded days, command with spaces', () => {
+  const p = parsePs('Sat Dec  2 07:01:05 2026     /opt/homebrew/bin/node /usr/local/bin/claude --resume\n');
+  assert.equal(p.startMs, new Date(2026, 11, 2, 7, 1, 5).getTime());
+  assert.equal(p.cmd, '/opt/homebrew/bin/node /usr/local/bin/claude --resume');
+  assert.equal(p.ticks, null);
+  assert.equal(parsePs(''), null);
+  assert.equal(parsePs('garbage here x y z w'), null);
 });
 
 test('request feed: model requests, tool calls, errors and denials', () => {

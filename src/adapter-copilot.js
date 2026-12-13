@@ -1,6 +1,6 @@
 'use strict';
 // The ONLY module that knows GitHub Copilot CLI's events.jsonl vocabulary.
-// It translates raw Copilot events into copilot-flow's small generic event set:
+// It translates raw Copilot events into agent-flow's small generic event set:
 //
 //   session.start {cwd, model, version, id}   session.cwd {cwd}   session.model {model}
 //   session.end   user   turn {state}   abort
