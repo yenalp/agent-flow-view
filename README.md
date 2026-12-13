@@ -8,7 +8,7 @@ and never writes to them or sends anything anywhere.
 Needs Node.js 18+. The desktop app also needs GTK 4 + libadwaita for Python:
 - **Arch:** `pacman -S nodejs gtk4 libadwaita python-gobject python-cairo` (plus `wmctrl xdotool` for Pin on X11)
 - **Debian/Ubuntu:** `apt install nodejs gir1.2-adw-1 python3-gi python3-gi-cairo`
-- **macOS:** `brew install node gtk4 libadwaita pygobject3` (optionally `librsvg` for the app icon)
+- **macOS:** `brew install node gtk4 libadwaita pygobject3 adwaita-icon-theme` (optionally `librsvg` for the app icon)
 
 Then, from the clone (it can live anywhere; re-run after moving it):
 
@@ -29,6 +29,13 @@ your config. The old `copilot-flow*` command names are kept as links for now, so
 
 ## What it shows
 Two views of the same live data:
+- **Grid of all open sessions** (where both views start when 2+ sessions are open):
+  - App: the window is split into a live, scaled-down flow diagram per session, laid out to keep them as large
+    as possible. They stay interactive (hover for details, click a command to copy it). Each tile's header shows
+    the session and its status (amber border = waiting for you); its ⤢ button, a double-click on the header, or the
+    tile's number `1`-`9` enlarges it. **All sessions** / `Esc` / `o` goes back.
+  - Terminal pane: one text card per session with status, agents, running command and a 5-minute sparkline;
+    `1`-`9` opens one, `o` goes back.
 - **Desktop app** (`agent-flow-app`, GTK 4): flow diagram You → Copilot → agents → folders with
   animated dashed connectors, activity chart, session/tool stats. `ctrl+alt+g` in kitty toggles it;
   also in the app menu as "Agent Flow". Hover anything for details; click a command to copy it.
@@ -53,7 +60,7 @@ session, with running commands. Zero dependencies (Node built-ins only). It only
 `~/.copilot/session-state/<id>/events.jsonl` and never writes to or sends anything.
 
 - **Toggle:** `ctrl+alt+|` in kitty (see `~/.config/kitty/kitty.conf`), or run `agent-flow` in any pane.
-- **Keys:** `s` cycles sessions (and pins the choice), `q` quits.
+- **Keys:** `o` grid ↔ detail, `1`-`9` open a session from the grid, `s` cycles sessions (and pins the choice), `q` quits.
 - **Panels:** Flow (session + agents, each agent in its own colour), Activity (braille chart of tool calls over 5 min, coloured by agent), Tools (usage bars), Session (counters), Folders.
 - **Status colours:** orange = main session, each subagent its own colour while running, **amber (pulsing) = waiting for your approval or answer**,
   green ✓ = done (fades after 5 s), red ✗ = failed or aborted (stays until your next prompt).

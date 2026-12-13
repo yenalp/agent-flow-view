@@ -488,6 +488,8 @@ function drawFooter(cv, W, H, f, st) {
     x = cv.put(x, y, ' switch  ', C.dim, o);
     x = cv.put(x, y, 'c', C.accent, { ...o, b: true });
     x = cv.put(x, y, ' clear  ', C.dim, o);
+    x = cv.put(x, y, 'o', C.accent, { ...o, b: true });
+    x = cv.put(x, y, ' grid  ', C.dim, o);
     x = cv.put(x, y, 'q', C.accent, { ...o, b: true });
     cv.put(x, y, ' quit', C.dim, o);
   }
@@ -551,4 +553,107 @@ function render(st, { width: W, height: H, now, tick, footer = {} }) {
   return cv.toLines();
 }
 
-module.exports = { render, fmtDur, fit, Canvas, C };
+// ---- grid: one card per open session ----------------------------------------------------
+const SPARK = '▁▂▃▄▅▆▇█';
+const GRID_CARD_H = 8;
+
+function gridLook(c, tick) {
+  const main = c.mainColor || C.orange;
+  switch (c.mode) {
+    case 'wait': return { border: tick % 8 < 4 ? C.amber : fade(C.amber, 0.55), status: C.amber };
+    case 'run': return { border: main, status: C.text };
+    case 'agents': return { border: main, status: C.text };
+    case 'idle': return { border: fade(main, 0.45), status: C.green };
+    default: return { border: C.faint, status: C.dim };
+  }
+}
+
+function gridCard(cv, x, y, w, c, i, now, tick) {
+  const look = gridLook(c, tick);
+  const inner = w - 4; const o = { bg: C.card };
+  cv.fill(x + 1, y + 1, w - 2, GRID_CARD_H - 2, C.card);
+  cv.put(x, y, '╭' + '─'.repeat(w - 2) + '╮', look.border);
+  for (let j = 1; j < GRID_CARD_H - 1; j++) { cv.put(x, y + j, '│', look.border, o); cv.put(x + w - 1, y + j, '│', look.border, o); }
+  cv.put(x, y + GRID_CARD_H - 1, '╰' + '─'.repeat(w - 2) + '╯', look.border);
+  const badge = ` ${i < 9 ? i + 1 + ' · ' : ''}${c.toolName} `;
+  cv.put(x + 2, y, fit(badge, w - 6), c.mode === 'wait' ? C.amber : look.border, { b: true });
+  const ago = c.active ? 'live' : c.lastAt ? fmtDur(now - c.lastAt).split(' ')[0] + ' ago' : '';
+  if (ago && len(badge) + len(ago) + 8 < w) cv.put(x + w - 3 - len(ago), y, ` ${ago} `, c.active ? C.green : C.faint);
+
+  const name = c.name || (c.fresh ? 'New session' : 'Untitled session');
+  cv.put(x + 2, y + 1, fit(name, inner - 2), C.text, { ...o, b: true });
+  if (c.selected) cv.put(x + w - 3, y + 1, '◆', C.accent, o);
+  cv.put(x + 2, y + 2, tailFit(tilde(c.cwd || '?'), inner), C.dim, o);
+  cv.put(x + 2, y + 3, fit((c.mode === 'run' || c.mode === 'wait' ? SPIN[tick % SPIN.length] + ' ' : '') + c.text, inner), look.status, { ...o, b: true });
+
+  // agents at work, or the model when there are none
+  let ax = x + 2;
+  if (c.agents.length) {
+    let shown = 0;
+    for (const a of c.agents) {
+      const label = fit(a.name, 14);
+      if (ax + len(label) + 3 > x + w - 6) break;
+      ax = cv.put(ax, y + 4, '■ ', a.waiting ? C.amber : a.color, o);
+      ax = cv.put(ax, y + 4, label + ' ', C.text, o);
+      shown++;
+    }
+    if (c.agentsBusy > shown) cv.put(ax, y + 4, `+${c.agentsBusy - shown}`, C.dim, o);
+  } else if (c.model) cv.put(ax, y + 4, fit(c.model, inner), C.purple, o);
+
+  if (c.cmd) {
+    const t = ` ${fmtDur(now - c.cmd.startedAt)}`;
+    const nx = cv.put(x + 2, y + 5, '$ ' + fit(c.cmd.command, inner - 2 - len(t)), c.mode === 'wait' ? C.amber : C.text, o);
+    cv.put(nx, y + 5, t, C.faint, o);
+  } else if (c.lastPrompt) cv.put(x + 2, y + 5, fit('› ' + c.lastPrompt, inner), C.faint, o);
+
+  const peak = Math.max(1, ...c.spark);
+  for (let k = 0; k < inner; k++) {
+    const v = c.spark[Math.floor((k * c.spark.length) / inner)];
+    cv.put(x + 2 + k, y + 6, v ? SPARK[Math.min(7, Math.round((v / peak) * 7))] : '·', v ? c.mainColor || C.orange : C.rule, o);
+  }
+}
+
+// cards: summaries from snapshot.summary(), oldest session first
+function renderGrid(cards, { width: W, height: H, now, tick, footer = {} }) {
+  const cv = new Canvas(W, H);
+  if (W < 24 || H < 8) { cv.put(1, 0, fit('pane too small', W - 2), C.dim); return cv.toLines(); }
+  let x = cv.put(1, 0, 'agent-flow', C.accent, { b: true });
+  x = cv.put(x, 0, '  │  ', C.rule);
+  cv.put(x, 0, `${cards.length} open session${cards.length === 1 ? '' : 's'}`, C.text, { b: true });
+  const waiting = cards.filter((c) => c.mode === 'wait').length;
+  if (waiting) {
+    const msg = `● ${waiting} WAITING ON YOU`;
+    cv.put(W - 1 - len(msg), 0, msg, tick % 8 < 4 ? C.amber : fade(C.amber, 0.5), { b: true });
+  }
+  for (let i = 1; i < W - 1; i++) cv.put(i, 1, '━', i < 13 ? C.accent : C.rule);
+
+  if (!cards.length) {
+    const mid = Math.floor(H / 2) - 2;
+    cv.put(2, mid, fit('No open Copilot or Claude Code sessions.', W - 4), C.dim);
+    cv.put(2, mid + 1, fit('Start `copilot` or `claude` and it appears here.', W - 4), C.faint);
+  } else {
+    const cols = Math.max(1, Math.min(cards.length, Math.floor((W - 1) / 34)));
+    const cw = Math.floor((W - 2 - (cols - 1)) / cols);
+    const rows = Math.max(1, Math.floor((H - 3) / GRID_CARD_H));
+    const fits = cols * rows;
+    cards.slice(0, fits).forEach((c, i) => {
+      gridCard(cv, 1 + (i % cols) * (cw + 1), 2 + Math.floor(i / cols) * GRID_CARD_H, cw, c, i, now, tick);
+    });
+    if (cards.length > fits) {
+      const more = `+${cards.length - fits} more · make the pane bigger`;
+      cv.put(W - 1 - len(more), H - 2, more, C.faint);
+    }
+  }
+
+  const y = H - 1; const o = { bg: C.footBg };
+  cv.fill(0, y, W, 1, C.footBg);
+  let fx = 1;
+  for (const [k, label] of [['1-9', ' open  '], ['o', ' detail  '], ['q', ' quit']]) {
+    fx = cv.put(fx, y, k, C.accent, { ...o, b: true });
+    fx = cv.put(fx, y, label, C.dim, o);
+  }
+  if (footer.warn) cv.put(fx + 2, y, fit(`⚠ ${footer.warn}`, W - fx - 3), C.amber, o);
+  return cv.toLines();
+}
+
+module.exports = { render, renderGrid, fmtDur, fit, Canvas, C };

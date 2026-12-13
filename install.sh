@@ -94,12 +94,16 @@ mac_icon() { # mac_icon <dest.icns>: render the SVG into an .icns, if a converte
 }
 
 install_mac_app() {
-  local py brew_hint="brew install gtk4 libadwaita pygobject3 node"
+  local py brew_hint="brew install gtk4 libadwaita pygobject3 adwaita-icon-theme node"
   py=$(python_for_app)
   if [[ -z "$py" ]]; then
     warn "GTK 4 / libadwaita for Python not found; the desktop app needs: $brew_hint"
     py=/opt/homebrew/bin/python3
     [[ -x "$py" ]] || py=/usr/local/bin/python3
+  fi
+  # GTK's button icons (enlarge, back, ticks) come from the Adwaita icon theme
+  if [[ ! -d /opt/homebrew/share/icons/Adwaita && ! -d /usr/local/share/icons/Adwaita ]]; then
+    warn "Adwaita icons not found; buttons may show blank icons (brew install adwaita-icon-theme)"
   fi
   say "macOS app: $MAC_APP"
   if [[ -n "$DRY" ]]; then say "  would write: $MAC_APP (launcher uses $py)"; return; fi

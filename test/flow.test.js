@@ -5,7 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createAdapter } = require('../src/adapter-copilot');
 const { createState, guessDir } = require('../src/state');
-const { render } = require('../src/render');
+const { render, renderGrid } = require('../src/render');
+const { summary } = require('../src/snapshot');
 const { choose, listAll } = require('../src/sessions');
 const { proc, psInfo, parsePs } = require('../src/proc');
 const os = require('node:os');
@@ -102,6 +103,30 @@ test('render: agent card, folder tree, running spinner and failure', () => {
   assert.match(out, /packages\//);
   assert.match(out, /✗ ~\$ cd packages\/api && npm test exit 1/);
   for (const l of out.split('\n')) assert.equal(Array.from(l).length, 64);
+});
+
+test('grid: a card per session with its status, busy agent, running command and activity', () => {
+  const { st } = run('8');
+  st.s.session.id = 'sess-1';
+  const card = summary(st, T0 + 5200, { name: 'Fix login' });
+  assert.equal(card.name, 'Fix login');
+  assert.deepEqual(card.agents.map((a) => a.name), ['Find things']);
+  assert.equal(card.cmd.command, 'ls src');
+  assert.ok(card.spark.reduce((a, b) => a + b, 0) > 0);
+
+  const idle = { ...card, id: 'sess-2', name: 'Other', mode: 'idle', text: 'Idle · your turn', agents: [], agentsBusy: 0, cmd: null };
+  const out = strip(renderGrid([card, idle], { width: 80, height: 12, now: T0 + 5200, tick: 0 }));
+  assert.match(out, /2 open sessions/);
+  assert.match(out, /1 · Copilot/);
+  assert.match(out, /2 · Copilot/);
+  assert.match(out, /■ Find things/);
+  assert.match(out, /\$ ls src/);
+  for (const l of out.split('\n')) assert.equal(Array.from(l).length, 80);
+
+  // more sessions than fit: say so rather than drawing over the footer
+  const many = strip(renderGrid(Array.from({ length: 5 }, (_, i) => ({ ...idle, id: 's' + i })), { width: 40, height: 20, now: T0, tick: 0 }));
+  assert.match(many, /\+3 more/);
+  assert.match(strip(renderGrid([], { width: 50, height: 12, now: T0, tick: 0 })), /No open Copilot or Claude Code sessions/);
 });
 
 test('render survives tiny panes and no session', () => {
